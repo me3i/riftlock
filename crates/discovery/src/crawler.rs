@@ -433,31 +433,16 @@ impl Crawler {
         // once per crawl — anything that does not 404 is attack surface.
         if self.wordlist {
             if let Ok(origin) = start_url.join("/") {
-                let mut targets = Vec::new();
-                for word in WORDLIST {
-                    if let Ok(target) = origin.join(word) {
-                        if guard.check(&target).is_ok() {
-                            targets.push(target);
-                        }
-                    }
-                }
-                // Same pass under each versioned API prefix; `record` dedups
-                // the overlap with the flat words.
-                for prefix in API_PREFIXES {
-                    for word in WORDLIST {
-                        if let Ok(target) = origin.join(&format!("{prefix}/{word}")) {
-                            if guard.check(&target).is_ok() {
-                                targets.push(target);
-                            }
-                        }
-                    }
-                }
-                for target in targets {
-                    if past_deadline(self.deadline) {
-                        break;
-                    }
-                    probe_word(client, &target, token, &mut found, self.deadline).await;
-                }
+                probe_path_branches(
+                    &origin,
+                    client,
+                    guard,
+                    token,
+                    &mut found,
+                    &mut metrics,
+                    self.deadline,
+                )
+                .await;
             }
         }
         if metrics.termination_reason.is_empty() {
@@ -486,21 +471,111 @@ const FILE_WORDS: &[&str] = &["download", "export", "import"];
 /// the proof payloads live in `riftlock-core` and the scanners.
 const LFI_CANARY: &str = "file=../../../../etc/passwd";
 
+/// Run each candidate branch independently; three consecutive WAF responses
+/// stop only that branch while branch peers continue.
+async fn probe_path_branches(
+    origin: &Url,
+    client: &Client,
+    guard: &ScopeGuard,
+    token: Option<&str>,
+    found: &mut Vec<String>,
+    metrics: &mut CrawlMetrics,
+    deadline: Option<std::time::Instant>,
+) {
+    for (branch, targets) in path_probe_branches(origin, guard, found) {
+        probe_branch(&branch, &targets, client, token, found, metrics, deadline).await;
+        if past_deadline(deadline) {
+            return;
+        }
+    }
+}
+
+async fn probe_branch(
+    branch: &str,
+    targets: &[Url],
+    client: &Client,
+    token: Option<&str>,
+    found: &mut Vec<String>,
+    metrics: &mut CrawlMetrics,
+    deadline: Option<std::time::Instant>,
+) {
+    let mut consecutive_blocks = 0;
+    for (index, target) in targets.iter().enumerate() {
+        if past_deadline(deadline) {
+            return;
+        }
+        if probe_word(client, target, token, found, metrics, deadline).await {
+            consecutive_blocks += 1;
+            if consecutive_blocks == 3 {
+                riftlock_core::logln!(
+                    "[!] Path-probe branch {branch} stopped after 3 consecutive WAF blocks; {} candidates left unattempted",
+                    targets.len() - index - 1
+                );
+                break;
+            }
+        } else {
+            consecutive_blocks = 0;
+        }
+    }
+}
+
+/// Build the origin and versioned-prefix branches once. Under a prefixed
+/// branch, skip a word that is itself a curated prefix (the prefix-inside-
+/// prefix cross-product); other multi-segment routes are kept. Candidates
+/// are deduplicated before requests.
+fn path_probe_branches(
+    origin: &Url,
+    guard: &ScopeGuard,
+    found: &[String],
+) -> Vec<(String, Vec<Url>)> {
+    let mut seen: HashSet<Url> = found
+        .iter()
+        .filter_map(|url| Url::parse(url).ok())
+        .collect();
+    let mut branches = Vec::with_capacity(API_PREFIXES.len() + 1);
+    for (branch, prefix) in std::iter::once(("origin", None)).chain(
+        API_PREFIXES
+            .iter()
+            .copied()
+            .map(|prefix| (prefix, Some(prefix))),
+    ) {
+        let mut targets = Vec::new();
+        for word in WORDLIST {
+            if prefix.is_some() && API_PREFIXES.contains(word) {
+                continue;
+            }
+            let path = match prefix {
+                Some(prefix) => format!("{prefix}/{word}"),
+                None => (*word).to_owned(),
+            };
+            let Ok(target) = origin.join(&path) else {
+                continue;
+            };
+            if guard.check(&target).is_ok() && seen.insert(target.clone()) {
+                targets.push(target);
+            }
+        }
+        branches.push((branch.to_owned(), targets));
+    }
+    branches
+}
+
 /// One wordlist probe: a plain GET; on 404, a file-shaped final path
 /// segment gets one LFI-canary retry. A non-404 either way records the
-/// (query-less) target as attack surface. Past the soft deadline nothing
-/// new is fetched: the wordlist is the crawl's biggest sequential fan-out,
-/// and a slow target must yield the surface found so far, not a timeout.
+/// (query-less) target as attack surface. Returns whether either response
+/// was a WAF block so its prefix branch can maintain a consecutive streak.
 async fn probe_word(
     client: &Client,
     target: &Url,
     token: Option<&str>,
     found: &mut Vec<String>,
+    metrics: &mut CrawlMetrics,
     deadline: Option<std::time::Instant>,
-) {
+) -> bool {
     if past_deadline(deadline) {
-        return;
+        return false;
     }
+    metrics.scheduled += 1;
     let get = |u: &Url| {
         let mut req = client.get(u.clone());
         if let Some(token) = token {
@@ -508,29 +583,43 @@ async fn probe_word(
         }
         req
     };
-    if let Ok(resp) = get(target).send().await {
-        if resp.status() != reqwest::StatusCode::NOT_FOUND {
-            record(found, target);
-            return;
-        }
-    }
+    let mut response = get(target).send().await;
     let file_shaped = target
         .path()
         .rsplit('/')
         .next()
         .is_some_and(|last| FILE_WORDS.contains(&last));
-    if !file_shaped {
-        return;
+    if response
+        .as_ref()
+        .is_ok_and(|response| response.status() == reqwest::StatusCode::NOT_FOUND)
+        && file_shaped
+        && !past_deadline(deadline)
+    {
+        if let Ok(canary) = Url::parse(&format!("{target}?{LFI_CANARY}")) {
+            response = get(&canary).send().await;
+        }
     }
-    let Ok(canary) = Url::parse(&format!("{target}?{LFI_CANARY}")) else {
-        return;
-    };
-    if past_deadline(deadline) {
-        return;
-    }
-    if let Ok(resp) = get(&canary).send().await {
-        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+    match response {
+        Ok(response) if matches!(response.status().as_u16(), 401 | 403 | 406 | 429 | 503) => {
+            metrics.blocked += 1;
+            true
+        }
+        Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
+            metrics.skipped += 1;
+            false
+        }
+        Ok(_) => {
             record(found, target);
+            metrics.tested += 1;
+            false
+        }
+        Err(error) => {
+            if error.is_timeout() {
+                metrics.timed_out += 1;
+            } else {
+                metrics.failed += 1;
+            }
+            false
         }
     }
 }
@@ -855,6 +944,15 @@ fn bundle_endpoints(
         let Ok(endpoint) = Url::parse(&path).or_else(|_| page.join(&path)) else {
             continue;
         };
+        let endpoint_path = endpoint.path();
+        let normalized_path = endpoint_path.to_ascii_lowercase();
+        if endpoint_path.contains(['"', '\'', '\\'])
+            || normalized_path.contains("%22")
+            || normalized_path.contains("%27")
+            || normalized_path.contains("%5c")
+        {
+            continue;
+        }
         if guard.check(&endpoint).is_err() {
             continue;
         }
@@ -871,7 +969,7 @@ fn bundle_endpoints(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Page at `/` linking to `/about` (link), `/app.js` (script) and a
@@ -984,6 +1082,137 @@ mod tests {
         assert!(
             !requests.iter().any(|r| r.url.path().contains("%22")),
             "a malformed request was sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn bundle_encoded_quote_path_is_not_requested() {
+        let server = MockServer::start().await;
+        let bundle_source = r#"fetch("/%22/main.js");"#;
+        assert!(crate::ast::discover_ast(bundle_source)
+            .iter()
+            .any(|item| matches!(
+                item,
+                Discovery::Endpoint { path, .. } if path == "/%22/main.js"
+            )));
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<script src='/app.js'></script>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app.js"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/javascript")
+                    .set_body_string(bundle_source),
+            )
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).expect("url");
+        let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
+        let crawler = Crawler {
+            deadline: None,
+            max_depth: 2,
+            max_pages: 10,
+            wordlist: false,
+        };
+        crawler
+            .crawl(&base, &Client::new_lab(), &guard, None)
+            .await
+            .expect("crawl");
+        let requests = server.received_requests().await.expect("requests");
+        assert!(requests
+            .iter()
+            .any(|request| request.url.path() == "/app.js"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.url.path().contains("%22")),
+            "encoded-quote bundle endpoint was requested: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bundle_escaped_and_nested_quotes_never_enter_urls() {
+        let server = MockServer::start().await;
+        let bundle_source = r#"
+            fetch("/api/\"nested\"?next=%2Fusers");
+            fetch("/api/search?q=one%2Ftwo&quote=%22value%22");
+        "#;
+        let discoveries = crate::ast::discover_ast(bundle_source);
+        assert!(discoveries.iter().any(|item| matches!(
+            item,
+            Discovery::Endpoint { path, .. } if path.contains("nested")
+        )));
+        assert!(discoveries.iter().any(|item| matches!(
+            item,
+            Discovery::Endpoint { path, .. } if path == "/api/search?q=one%2Ftwo&quote=%22value%22"
+        )));
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<script src='/app.js'></script>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app.js"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/javascript")
+                    .set_body_string(bundle_source),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).expect("url");
+        let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
+        let crawler = Crawler {
+            deadline: None,
+            max_depth: 2,
+            max_pages: 10,
+            wordlist: false,
+        };
+        let urls = crawler
+            .crawl(&base, &Client::new_lab(), &guard, None)
+            .await
+            .expect("crawl");
+        let root = base.as_str().trim_end_matches('/');
+        assert!(
+            !urls.iter().any(|url| url.contains("nested")),
+            "escaped/nested quote endpoint entered the URL inventory: {urls:?}"
+        );
+        assert!(
+            urls.iter()
+                .any(|url| url == &format!("{root}/api/search?q=one%2Ftwo&quote=%22value%22")),
+            "legitimate encoded query values were not preserved: {urls:?}"
+        );
+        let requests = server.received_requests().await.expect("requests");
+        assert!(requests
+            .iter()
+            .any(|request| request.url.path() == "/app.js"));
+        assert!(
+            requests.iter().any(|request| {
+                request.url.path() == "/api/search"
+                    && request.url.query() == Some("q=one%2Ftwo&quote=%22value%22")
+            }),
+            "legitimate encoded query was changed: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|request| {
+                request.url.path().contains(['"', '\'', '\\'])
+                    || request.url.path().to_ascii_lowercase().contains("%22")
+                    || request.url.path().to_ascii_lowercase().contains("%27")
+                    || request.url.path().to_ascii_lowercase().contains("%5c")
+            }),
+            "quote characters entered a constructed path: {requests:?}"
         );
     }
 
@@ -1184,6 +1413,134 @@ mod tests {
                 .iter()
                 .any(|u| u.contains("/config") || u.contains("/metrics") || u.contains("/admin")),
             "{urls:?}"
+        );
+    }
+
+    #[test]
+    fn path_probe_candidates_avoid_prefix_cross_products_and_deduplicate() {
+        let base = Url::parse("http://example.test/").expect("base URL");
+        let guard = ScopeGuard::new_lab(&["http://example.test"]).expect("guard");
+        let origin = base.join("/").expect("origin");
+        let branches = path_probe_branches(&origin, &guard, &[]);
+        let candidates: Vec<String> = branches
+            .iter()
+            .flat_map(|(_, targets)| targets.iter().map(|target| target.path().to_owned()))
+            .collect();
+        // FR-016: a curated prefix is not nested inside another prefix.
+        assert!(!candidates.contains(&"/api/v1/api/v1".to_owned()));
+        assert!(!candidates.contains(&"/api/v1/api/v2".to_owned()));
+        assert!(!candidates.contains(&"/api/v1/rest/v1".to_owned()));
+        // Other multi-segment routes are still tried under every prefix.
+        assert!(candidates.contains(&"/api/v1/admin/login".to_owned()));
+        assert!(candidates.contains(&"/api/v2/users/update".to_owned()));
+        assert!(candidates.contains(&"/rest/v1/internal/config".to_owned()));
+        assert!(candidates.contains(&"/api/v1/admin".to_owned()));
+        assert!(candidates.contains(&"/admin/login".to_owned()));
+        let unique: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            candidates.len(),
+            "duplicate candidates: {candidates:?}"
+        );
+
+        let shadowed = vec!["http://example.test/admin".to_owned()];
+        let branches = path_probe_branches(&origin, &guard, &shadowed);
+        assert!(!branches
+            .iter()
+            .flat_map(|(_, targets)| targets)
+            .any(|target| target.path() == "/admin"));
+    }
+
+    #[tokio::test]
+    async fn path_probe_waf_streak_is_per_branch_resets_and_records_blocked_coverage() {
+        let server = MockServer::start().await;
+        let base = spawn_bare(&server).await;
+        let origin = base.join("/").expect("origin");
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/v1/(admin|rest|graphql|backup|config)$"))
+            .respond_with(ResponseTemplate::new(403))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/api"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/admin"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/api"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let targets = [
+            "/api/v1/admin",
+            "/api/v1/api",
+            "/api/v1/rest",
+            "/api/v1/graphql",
+            "/api/v1/backup",
+            "/api/v1/config",
+        ]
+        .iter()
+        .map(|path| origin.join(path.trim_start_matches('/')).expect("target"))
+        .collect::<Vec<_>>();
+        let peer = vec![origin.join("api/v2/admin").expect("peer target")];
+        let mut found = Vec::new();
+        let mut metrics = CrawlMetrics::default();
+        probe_branch(
+            "api/v1",
+            &targets,
+            &Client::new_lab(),
+            None,
+            &mut found,
+            &mut metrics,
+            None,
+        )
+        .await;
+        probe_branch(
+            "api/v2",
+            &peer,
+            &Client::new_lab(),
+            None,
+            &mut found,
+            &mut metrics,
+            None,
+        )
+        .await;
+        let requests = server.received_requests().await.expect("requests");
+        assert!(requests
+            .iter()
+            .any(|request| request.url.path() == "/api/v1/api"));
+        assert!(requests
+            .iter()
+            .any(|request| request.url.path() == "/api/v2/admin"));
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.path() == "/api/v1/graphql"),
+            "the non-blocked response must reset the WAF streak"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path().starts_with("/api/v1/"))
+                .count(),
+            5,
+            "non-blocked response resets the streak; stop after the next three blocks"
+        );
+        assert_eq!(
+            metrics.blocked, 4,
+            "blocked attempts not accounted: {metrics:?}"
+        );
+        assert!(
+            metrics.reconciles(),
+            "crawl metrics must reconcile: {metrics:?}"
         );
     }
 
