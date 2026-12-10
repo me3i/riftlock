@@ -2,8 +2,8 @@
 
 use crate::ui::theme::{aggregation, muted, term_width, unicode_ok};
 use riftlock_core::{
-    severity_of, AccountingValidation, CrawlMetrics, DiscoveredEndpoint, EndpointOutcome,
-    EndpointRecord, Finding, ScanVerdict, Severity,
+    AccountingValidation, CrawlMetrics, DiscoveredEndpoint, EndpointOutcome, EndpointRecord,
+    Finding, ScanVerdict, Severity,
 };
 use std::collections::HashSet;
 
@@ -471,7 +471,7 @@ pub fn print_vulnerable_pages(findings: &[Finding]) -> Vec<String> {
     let mut groups: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     let mut seen: [HashSet<String>; 2] = [HashSet::new(), HashSet::new()];
     for finding in findings {
-        let severity = severity_of(finding.evidence());
+        let severity = riftlock_core::severity_for(finding.evidence(), finding.confidence());
         let (group, seen) = match severity {
             Severity::Critical => (&mut groups[0], &mut seen[0]),
             Severity::High => (&mut groups[1], &mut seen[1]),

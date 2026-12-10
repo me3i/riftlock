@@ -444,12 +444,12 @@ mod tests {
     }
 
     #[test]
-    fn potential_sensitive_data_is_displayed_as_high_without_changing_machine_severity() {
+    fn potential_sensitive_data_is_displayed_as_high_in_all_severity_apis() {
         let finding = make(Evidence::SensitiveDataExposure {
             url: "https://x/config".into(),
             data_type: "api key".into(),
         });
-        assert_eq!(crate::severity(&finding), "Critical");
+        assert_eq!(crate::severity(&finding), "High");
         let out = to_html(std::slice::from_ref(&finding));
         assert!(out.contains("<b>1</b>High"));
         assert!(out.contains("class=\"severity-chip sev-high\">High</span>"));

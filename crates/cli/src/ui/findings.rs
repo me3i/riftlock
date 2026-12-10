@@ -7,11 +7,16 @@ use crate::ui::theme::{info, muted, scanning, separator, severity_tag, unicode_o
 use riftlock_core::{Evidence, Finding};
 use std::time::Duration;
 
+/// Tier used by terminal finding lines and their sorted order.
+fn severity_for_finding(finding: &Finding) -> Severity {
+    riftlock_core::severity_for(finding.evidence(), finding.confidence())
+}
+
 /// Sort findings in requested Critical → High → Medium → Low order, with
 /// informational and unknown evidence after the known severity tiers.
 #[must_use]
-pub fn severity_rank(evidence: &Evidence) -> u8 {
-    match riftlock_core::severity_of(evidence) {
+pub fn severity_rank(finding: &Finding) -> u8 {
+    match severity_for_finding(finding) {
         Severity::Critical => 0,
         Severity::High => 1,
         Severity::Medium => 2,
@@ -32,7 +37,7 @@ pub fn print_finding(finding: &Finding) {
         riftlock_core::Confidence::Confirmed => "",
         _ => " [confidence: other]",
     };
-    match describe(evidence) {
+    match describe_finding(finding) {
         Some((sev, msg)) => println!("  {} {}{}", severity_tag(sev), msg, calibration),
         // Evidence is non_exhaustive: future variants print raw JSON.
         None => println!(
@@ -45,9 +50,15 @@ pub fn print_finding(finding: &Finding) {
 
 /// The authoritative tier, then the renderer's one-line message. Variants
 /// without a dedicated sentence fall back to raw JSON in `print_finding`.
+#[cfg(test)]
 fn describe(evidence: &Evidence) -> Option<(Severity, String)> {
     let message = describe_message(evidence)?;
     Some((riftlock_core::severity_of(evidence), message))
+}
+
+fn describe_finding(finding: &Finding) -> Option<(Severity, String)> {
+    let message = describe_message(finding.evidence())?;
+    Some((severity_for_finding(finding), message))
 }
 
 /// Message only; severity lives solely in `riftlock_core::severity_of`.
@@ -252,7 +263,7 @@ fn severity_counts(findings: &[Finding], chains: &[Finding]) -> (usize, usize, u
     let mut medium = 0usize;
     let mut warnings = 0usize;
     for f in findings.iter().chain(chains.iter()) {
-        match riftlock_core::severity_of(f.evidence()) {
+        match severity_for_finding(f) {
             Severity::Critical => critical += 1,
             Severity::High => high += 1,
             Severity::Medium => medium += 1,
@@ -381,13 +392,13 @@ mod tests {
                 full: Default::default(),
             },
         ]
-        .map(|evidence| severity_rank(&evidence));
+        .map(|evidence| severity_rank(&admitted(evidence)));
         assert_eq!(ranks, [3, 1, 0]);
     }
 
     /// The known disagreements from the audit, plus one Low case so the
     /// reportable tiers are exercised. Terminal, report totals and SARIF
-    /// must all derive from the same `severity_of` result.
+    /// must all derive from the same severity result.
     #[test]
     fn all_renderers_agree_on_severity() {
         let cases: Vec<(Evidence, Severity)> = vec![
@@ -465,10 +476,11 @@ mod tests {
             assert_eq!(describe(&evidence).map(|(s, _)| s), Some(tier));
 
             let finding = admitted(evidence);
+            let finding_tier = severity_for_finding(&finding);
             assert_eq!(
                 riftlock_report::severity(&finding),
-                tier.as_str(),
-                "report totals disagree: {tier:?}"
+                finding_tier.as_str(),
+                "report totals disagree: {finding_tier:?}"
             );
             let sarif = riftlock_report::to_sarif(std::slice::from_ref(&finding));
             let doc: serde_json::Value = serde_json::from_str(&sarif).expect("sarif json");

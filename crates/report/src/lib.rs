@@ -14,7 +14,7 @@ pub use ndjson::to_ndjson;
 pub use pdf::{to_pdf, PdfError};
 pub use sarif::{to_sarif, to_sarif_with_status};
 
-use riftlock_core::{severity_of, Confidence, Evidence, Finding, Severity, SourceKind};
+use riftlock_core::{severity_for, Confidence, Evidence, Finding, Severity, SourceKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The scan's coverage report: what the engines actually probed, what
@@ -95,26 +95,17 @@ pub fn rule_id(evidence: &Evidence) -> &'static str {
     }
 }
 
-/// Severity tier for a finding. The single authoritative mapping lives in
-/// `riftlock_core::severity_of`; this wrapper preserves the existing public
-/// `&'static str` API and the same tiers the terminal uses.
+/// Severity tier for a finding, incorporating its proof confidence. The
+/// wrapper preserves the existing public `&'static str` API.
 #[must_use]
 pub fn severity(finding: &Finding) -> &'static str {
-    riftlock_core::severity_of(finding.evidence()).as_str()
+    severity_for(finding.evidence(), finding.confidence()).as_str()
 }
 
-/// Severity as the human-facing renderers present it. Passive
-/// `SensitiveDataExposure` observations are shown as High until verified;
-/// the machine-readable severity remains [`severity`].
+/// Severity as presented by human-facing renderers.
 #[must_use]
 pub fn display_severity(finding: &Finding) -> Severity {
-    if finding.confidence() == Confidence::Potential
-        && matches!(finding.evidence(), Evidence::SensitiveDataExposure { .. })
-    {
-        Severity::High
-    } else {
-        severity_of(finding.evidence())
-    }
+    severity_for(finding.evidence(), finding.confidence())
 }
 
 /// Whether a finding belongs under "FIX THESE FIRST" rather than the

@@ -2003,7 +2003,7 @@ fn dedup_findings(findings: &mut Vec<Finding>) -> usize {
 
 fn finalize_findings(findings: &mut Vec<Finding>) {
     dedup_findings(findings);
-    findings.sort_by_key(|f| ui::findings::severity_rank(f.evidence()));
+    findings.sort_by_key(ui::findings::severity_rank);
 }
 
 /// Dedup across URL paths: the same sink/parameter is one finding wherever
@@ -4218,10 +4218,7 @@ mod tests {
         );
         finalize_findings(&mut findings);
         assert_eq!(findings.len(), 56);
-        let ranks: Vec<_> = findings
-            .iter()
-            .map(|f| ui::findings::severity_rank(f.evidence()))
-            .collect();
+        let ranks: Vec<_> = findings.iter().map(ui::findings::severity_rank).collect();
         assert_eq!(ranks.iter().filter(|r| **r == 1).count(), 49);
         assert_eq!(ranks[0], 0);
         assert!(ranks.windows(2).all(|w| w[0] <= w[1]));

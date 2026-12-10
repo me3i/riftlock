@@ -730,13 +730,15 @@ mod tests {
             "Some pages were blocked by the site's firewall, required a login, or timed out and could not be tested."
         )));
 
+        let mut coverage = ScanCoverage::default();
+        coverage.vulnerability_checks_inconclusive = 1;
         let findings_partial = render_for_with_verdict(
             &[ProofGate::admit(Evidence::AuthBypass {
                 endpoint: "https://example.test/login".into(),
                 method: "POST".into(),
             })
             .expect("auth bypass evidence admitted")],
-            &ScanCoverage::default(),
+            &coverage,
             true,
             true,
         );

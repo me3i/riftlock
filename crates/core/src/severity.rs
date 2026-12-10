@@ -5,6 +5,7 @@
 //! `non_exhaustive` to outside consumers), so adding an `Evidence` variant is
 //! a compile error here rather than a silent fallthrough to a default tier.
 
+use crate::proof::Confidence;
 use crate::types::{Evidence, SourceKind};
 use serde::{Deserialize, Serialize};
 
@@ -155,6 +156,21 @@ pub fn severity_of(evidence: &Evidence) -> Severity {
         | Evidence::ParameterDiscovery { .. }
         | Evidence::TechFingerprint { .. }
         | Evidence::DnsMisconfiguration { .. } => Severity::Info,
+    }
+}
+
+/// The severity tier a finding actually carries, given how strongly it was
+/// proven. An unverified sensitive-data match stays High until verified;
+/// everything else keeps its evidence tier, so confidence can only raise a
+/// provisional finding to its confirmed tier, never lower it.
+#[must_use]
+pub fn severity_for(evidence: &Evidence, confidence: Confidence) -> Severity {
+    if confidence == Confidence::Potential
+        && matches!(evidence, Evidence::SensitiveDataExposure { .. })
+    {
+        Severity::High
+    } else {
+        severity_of(evidence)
     }
 }
 
@@ -591,6 +607,38 @@ mod tests {
         assert_eq!(variants.len(), 57, "table must cover every variant");
         for (evidence, expected) in &variants {
             assert_eq!(severity_of(evidence), *expected, "{evidence:?}");
+        }
+    }
+
+    #[test]
+    fn confirmed_severity_is_never_below_potential_for_the_same_evidence() {
+        let sensitive = Evidence::SensitiveDataExposure {
+            url: "https://x/app.js".into(),
+            data_type: "stripe_secret_key".into(),
+        };
+        assert_eq!(
+            severity_for(&sensitive, Confidence::Potential),
+            Severity::High
+        );
+        assert_eq!(
+            severity_for(&sensitive, Confidence::Confirmed),
+            Severity::Critical
+        );
+
+        for (evidence, _) in all_variants() {
+            let potential = severity_for(&evidence, Confidence::Potential);
+            let confirmed = severity_for(&evidence, Confidence::Confirmed);
+            let rank = |severity| match severity {
+                Severity::Critical => 0,
+                Severity::High => 1,
+                Severity::Medium => 2,
+                Severity::Low => 3,
+                Severity::Info => 4,
+            };
+            assert!(
+                rank(confirmed) <= rank(potential),
+                "confirmed {confirmed:?} ranked below potential {potential:?} for {evidence:?}"
+            );
         }
     }
 

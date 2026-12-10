@@ -44,7 +44,7 @@ pub use scanner::{
 pub use scope::{ScanPolicy, ScopeError, ScopeGuard};
 pub use scope_file::ScopeConfig;
 pub use session::SessionMatrix;
-pub use severity::{severity_of, Severity};
+pub use severity::{severity_for, severity_of, Severity};
 pub use transport::TransportError;
 pub use types::{Depth, Evidence, KeyType, ProbeStatus, ProvenanceKind, SecretValue, SourceKind};
 pub use verdict::ScanVerdict;
