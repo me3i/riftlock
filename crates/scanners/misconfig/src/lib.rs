@@ -3,7 +3,8 @@
 
 use riftlock_core::ScopedClient as Client;
 use riftlock_core::{
-    Coverage, EndpointOutcome, Evidence, Finding, ProofGate, ScanError, Scanner, ScopeGuard,
+    CheckState, Coverage, EndpointOutcome, Evidence, Finding, ProofGate, ScanError, Scanner,
+    ScopeGuard,
 };
 use std::collections::HashSet;
 use std::time::Duration;
@@ -228,14 +229,20 @@ impl Scanner for MisconfigScanner {
         // Header, CORS and cookie checks are passive GET observations, so
         // Normal depth runs them too. A timed-out root is negative space, not a
         // reason to abandon the rest of the sample; other failures still abort.
+        let root_check = self.coverage.begin_check();
         let mut findings = match probe_target(url, client, guard).await {
-            Ok(found) => found,
+            Ok(found) => {
+                let _ = root_check.finish(CheckState::Completed);
+                found
+            }
             Err(ProbeFailure::TimedOut) => {
+                let _ = root_check.finish(CheckState::TimedOut);
                 self.coverage
                     .endpoint_at(url.as_str(), EndpointOutcome::TimedOut);
                 Vec::new()
             }
             Err(ProbeFailure::Failed(error)) => {
+                let _ = root_check.finish(CheckState::Failed);
                 self.coverage
                     .endpoint_at(url.as_str(), EndpointOutcome::Failed);
                 return Err(error);
@@ -287,8 +294,16 @@ impl Scanner for MisconfigScanner {
                 };
                 let client = client.clone();
                 let guard = guard.clone();
+                let coverage = self.coverage.clone();
                 tasks.spawn(async move {
+                    let check = coverage.begin_check();
                     let result = probe_target(&target, &client, &guard).await;
+                    let state = match &result {
+                        Ok(_) => CheckState::Completed,
+                        Err(ProbeFailure::TimedOut) => CheckState::TimedOut,
+                        Err(ProbeFailure::Failed(_)) => CheckState::Failed,
+                    };
+                    let _ = check.finish(state);
                     (target, result)
                 });
             }
@@ -692,7 +707,8 @@ mod tests {
             .await;
         let url = Url::parse(&server.uri()).expect("mock URL");
         let guard = ScopeGuard::new_lab(&[server.uri().as_str()]).expect("lab scope");
-        let findings = MisconfigScanner::default()
+        let scanner = MisconfigScanner::default();
+        let findings = scanner
             .scan(&url, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
@@ -701,6 +717,9 @@ mod tests {
             Evidence::SecurityMisconfiguration { issue, severity, .. }
                 if issue == "cors_reflect_credentials" && severity == "High"
         )));
+        let coverage = scanner.coverage.snapshot(1);
+        assert!(findings.is_empty() || coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.check_accounting_invariant());
     }
 
     #[tokio::test]

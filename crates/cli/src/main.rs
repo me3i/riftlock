@@ -1787,25 +1787,32 @@ async fn run_scanners(
         riftlock_core::logln!("[!] Warning: {failures} scanners failed; coverage is incomplete.");
     }
     // Passive tech fingerprinting rides the same pipeline: page + bundle
-    // markers become informational TechFingerprint evidence (skipped on
-    // transport failure or budget overrun — coverage already stands).
-    if let Ok(matches) = tokio::time::timeout(
+    // markers become informational TechFingerprint evidence.
+    let fingerprint_check = coverage.begin_check();
+    match tokio::time::timeout(
         FINGERPRINT_BUDGET,
         riftlock_fingerprint::tech_url(&http, parsed, guard, coverage, &fetch_cache),
     )
     .await
-    .unwrap_or_else(|_| {
-        riftlock_core::logln!("[!] Warning: fingerprinting exceeded its budget; skipped.");
-        Ok(Vec::new())
-    }) {
-        for m in matches {
-            if let Ok(f) = riftlock_core::ProofGate::admit(Evidence::TechFingerprint {
-                technology: m.technology,
-                version: m.version,
-                confidence: m.confidence,
-            }) {
-                findings.push(f);
+    {
+        Ok(Ok(matches)) => {
+            let _ = fingerprint_check.finish(riftlock_core::CheckState::Completed);
+            for m in matches {
+                if let Ok(f) = riftlock_core::ProofGate::admit(Evidence::TechFingerprint {
+                    technology: m.technology,
+                    version: m.version,
+                    confidence: m.confidence,
+                }) {
+                    findings.push(f);
+                }
             }
+        }
+        Ok(Err(_)) => {
+            let _ = fingerprint_check.finish(riftlock_core::CheckState::Failed);
+        }
+        Err(_) => {
+            riftlock_core::logln!("[!] Warning: fingerprinting exceeded its budget; skipped.");
+            let _ = fingerprint_check.finish(riftlock_core::CheckState::TimedOut);
         }
     }
     for url in http.circuit_skipped() {
