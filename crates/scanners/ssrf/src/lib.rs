@@ -175,6 +175,7 @@ impl Scanner for SsrfScanner {
                 if probes >= MAX_PROBES {
                     return Ok(findings);
                 }
+                let check = self.coverage.begin_check();
                 probes += 1;
                 let control = match SsrfScanner::probe(client, &target, param, CONTROL_URL).await {
                     Ok(Some(control)) => control,
@@ -182,12 +183,13 @@ impl Scanner for SsrfScanner {
                         riftlock_core::logln!("[-] SSRF skipped: control probe unreachable");
                         self.coverage
                             .endpoint_at(target.as_str(), riftlock_core::EndpointOutcome::Skipped);
-                        self.coverage.scope_rejected_check();
+                        let _ = check.finish(riftlock_core::CheckState::Inconclusive);
                         return Ok(Vec::new());
                     }
                 };
                 for &payload in PAYLOADS {
                     if probes >= MAX_PROBES {
+                        let _ = check.finish(riftlock_core::CheckState::Inconclusive);
                         return Ok(findings);
                     }
                     probes += 1;
@@ -198,14 +200,17 @@ impl Scanner for SsrfScanner {
                                 "[!] SSRF probe unreadable ({error}); endpoint marked failed."
                             );
                             self.coverage.unreadable_endpoint_at(target.as_str());
+                            let _ = check.finish(riftlock_core::CheckState::Failed);
                             break 'endpoint;
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            let _ = check.finish(riftlock_core::CheckState::Failed);
+                            return Err(error);
+                        }
                     };
                     let Some((body, status, elapsed, redirected)) = probed else {
                         self.coverage
                             .endpoint_at(target.as_str(), riftlock_core::EndpointOutcome::TimedOut);
-                        let check = self.coverage.begin_check();
                         let _ = check.finish(riftlock_core::CheckState::TimedOut);
                         break 'endpoint;
                     };
@@ -221,6 +226,7 @@ impl Scanner for SsrfScanner {
                         break;
                     }
                 }
+                let _ = check.finish(riftlock_core::CheckState::Completed);
             }
         }
         Ok(findings)
@@ -353,14 +359,22 @@ mod tests {
 
         let base = Url::parse(server.uri().as_str()).expect("url");
         let guard = ScopeGuard::new_lab(&[server.uri().as_str()]).expect("guard");
+        let coverage = Coverage::default();
         let scanner = SsrfScanner {
             endpoints: vec!["/fetch".to_owned()],
+            coverage: coverage.clone(),
             ..Default::default()
         };
         let findings = Scanner::scan(&scanner, &base, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
         assert_eq!(findings.len(), 1);
+        let snapshot = coverage.snapshot(1);
+        assert!(
+            findings.is_empty() || snapshot.vulnerability_checks_attempted >= 1,
+            "SSRF findings require registered coverage checks: {snapshot:?}"
+        );
+        assert!(snapshot.check_accounting_invariant());
         assert!(matches!(
             findings[0].evidence(),
             Evidence::SsrF { endpoint, payload }
