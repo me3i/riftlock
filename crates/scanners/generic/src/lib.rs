@@ -892,6 +892,43 @@ static SSN: LazyLock<Regex> = LazyLock::new(|| {
 static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("static regex")
 });
+static PRIVATE_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("static regex"));
+static KEY_VALUE_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(client_secret|api_key|password|accountkey|sharedaccesssignature)\s*[:=]\s*[[:punct:]]?([A-Za-z0-9_+/=-]{12,})"#)
+        .expect("static regex")
+});
+static SECRET_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+/=-]{20,}").expect("static regex"));
+static SECRET_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(secret|token|credential|private.?key|api.?key|password|service.?account)")
+        .expect("static regex")
+});
+
+/// Per-character Shannon entropy: real keys mix ~4-6 bits/char, English and
+/// identifiers stay around 2-3. Requiring a digit and a letter rejects
+/// repeated-character and word-like tokens.
+fn looks_random(value: &str) -> bool {
+    if value.len() < 20 {
+        return false;
+    }
+    let mut counts = [0usize; 256];
+    for byte in value.bytes() {
+        counts[byte as usize] += 1;
+    }
+    let len = value.len() as f64;
+    let entropy = counts
+        .iter()
+        .filter(|&&count| count > 0)
+        .map(|&count| {
+            let p = count as f64 / len;
+            -p * p.log2()
+        })
+        .sum::<f64>();
+    entropy >= 3.5
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+}
 
 /// Scan one fetched body for live secrets and sensitive JWT claims: the
 /// exact secret pattern or a decoded sensitive claim is the proof, never a
@@ -913,6 +950,7 @@ pub fn scan_secrets(
         ("google_api_key", &*GOOGLE_KEY),
         ("aws_access_key_id", &*AWS_KEY),
         ("ssn", &*SSN),
+        ("private_key", &*PRIVATE_KEY),
     ] {
         if re.is_match(body) {
             emit_unique(
@@ -927,6 +965,59 @@ pub fn scan_secrets(
                 },
             )?;
         }
+    }
+    for capture in KEY_VALUE_SECRET.captures_iter(body) {
+        let data_type = capture
+            .get(1)
+            .expect("capture group")
+            .as_str()
+            .to_ascii_lowercase();
+        emit_unique(
+            findings,
+            seen,
+            "SensitiveDataExposure",
+            url,
+            &data_type,
+            Evidence::SensitiveDataExposure {
+                url: url.to_owned(),
+                data_type: data_type.clone(),
+            },
+        )?;
+    }
+    if SECRET_TOKEN.find_iter(body).any(|token| {
+        let value = token.as_str();
+        let line_start = body[..token.start()].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = body[token.end()..]
+            .find('\n')
+            .map_or(body.len(), |i| token.end() + i);
+        (SECRET_CONTEXT.is_match(url) || SECRET_CONTEXT.is_match(&body[line_start..line_end]))
+            && looks_random(value)
+    }) {
+        emit_unique(
+            findings,
+            seen,
+            "SensitiveDataExposure",
+            url,
+            "high_entropy_secret",
+            Evidence::SensitiveDataExposure {
+                url: url.to_owned(),
+                data_type: "high_entropy_secret".to_owned(),
+            },
+        )?;
+    }
+    for _ in JWT.find_iter(body) {
+        emit_unique(
+            findings,
+            seen,
+            "SensitiveDataExposure",
+            url,
+            "jwt_token",
+            Evidence::SensitiveDataExposure {
+                url: url.to_owned(),
+                data_type: "jwt_token".to_owned(),
+            },
+        )?;
+        break;
     }
     // A JWT whose decoded payload carries `role: "admin"` or a password
     // field leaks an authorization decision in a forgeable token.
@@ -6109,13 +6200,71 @@ mod tests {
         assert!(!SSN.is_match("123-45-67890"));
     }
 
+    #[test]
+    fn private_key_block_detected() {
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://example.test/app.js",
+            "const k = '-----BEGIN RSA PRIVATE KEY-----\\nMIIEow';",
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        assert!(findings.iter().any(|finding| matches!(
+            finding.evidence(),
+            Evidence::SensitiveDataExposure { data_type, .. } if data_type == "private_key"
+        )));
+    }
+
+    #[test]
+    fn generic_key_value_secret_detected() {
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://example.test/config.js",
+            "api_key=AbCdEf1234567890XyZq",
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        assert!(findings.iter().any(|finding| matches!(
+            finding.evidence(),
+            Evidence::SensitiveDataExposure { data_type, .. } if data_type == "api_key"
+        )));
+    }
+
+    #[test]
+    fn unexpected_column_with_random_value_flagged() {
+        // Neither the URL nor the hardcoded key names say "stripe"/"aws": the
+        // random value next to a sensitive column label is the whole proof.
+        let token = "b7Qm2Xz9Lp4Vt8Rw3Nc6Kd1Hs5Jg0Fa";
+        let body = format!("credential_refresh,{token}\n");
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://example.test/exports/nightly-dump.csv",
+            &body,
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        assert!(findings.iter().any(|finding| matches!(
+            finding.evidence(),
+            Evidence::SensitiveDataExposure { data_type, .. } if data_type == "high_entropy_secret"
+        )));
+        // A long but word-like value is not a secret.
+        assert!(!looks_random("aaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!looks_random("this_is_a_long_readable_identifier"));
+    }
+
     #[tokio::test]
     async fn page_secret_and_jwt_emits_findings() {
         let stripe_key = ["sk_", "live_", "51H8xYzABCdefGHIjklMNOpqr"].concat();
         let body = format!("var cfg = {{key: '{stripe_key}', tok: 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4iLCJwYXNzd29yZCI6InNlY3JldDEyMyJ9.sig'}};");
         let (_server, base, guard) = start_page(&format!("<html><body>{body}</body></html>")).await;
         let findings = scan(&base, &guard, false).await.expect("scan");
-        assert_eq!(findings.len(), 2);
+        assert_eq!(findings.len(), 3);
         match findings[0].evidence() {
             Evidence::SensitiveDataExposure { url, data_type } => {
                 assert_eq!(data_type, "stripe_secret_key");
@@ -6124,6 +6273,13 @@ mod tests {
             other => panic!("expected SensitiveDataExposure, got {other:?}"),
         }
         match findings[1].evidence() {
+            Evidence::SensitiveDataExposure { url, data_type } => {
+                assert_eq!(data_type, "jwt_token");
+                assert_eq!(url, base.as_str());
+            }
+            other => panic!("expected SensitiveDataExposure, got {other:?}"),
+        }
+        match findings[2].evidence() {
             Evidence::JwtVulnerability { endpoint, issue } => {
                 assert_eq!(endpoint, base.as_str());
                 assert_eq!(issue, "sensitive_claim");
