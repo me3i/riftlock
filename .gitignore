@@ -4,3 +4,4 @@
 *.html
 /riftlock-checkpoint-scan-*.json
 /riftlock-report.sarif
+.specify/
