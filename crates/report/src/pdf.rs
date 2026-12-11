@@ -29,7 +29,28 @@ pub struct PdfError(#[from] printpdf::Error);
 /// Returns [`PdfError`] if printpdf fails to register the built-in font or
 /// serialize the document.
 pub fn to_pdf(findings: &[Finding], tested: &TestedSurface) -> Result<Vec<u8>, PdfError> {
-    let lines = report_lines(findings, tested);
+    to_pdf_inner(findings, tested, None)
+}
+
+/// Render a PDF whose header states the shared scan status, so an
+/// incomplete assessment cannot look complete.
+///
+/// # Errors
+/// Same as [`to_pdf`].
+pub fn to_pdf_with_status(
+    findings: &[Finding],
+    tested: &TestedSurface,
+    status: &str,
+) -> Result<Vec<u8>, PdfError> {
+    to_pdf_inner(findings, tested, Some(status))
+}
+
+fn to_pdf_inner(
+    findings: &[Finding],
+    tested: &TestedSurface,
+    status: Option<&str>,
+) -> Result<Vec<u8>, PdfError> {
+    let lines = report_lines(findings, tested, status);
 
     let (doc, first_page, first_layer) = PdfDocument::new(
         "RIFTLOCK SECURITY REPORT",
@@ -115,12 +136,26 @@ fn wrap_pdf_line(text: &str, size: f32) -> Vec<String> {
 
 /// Ordered PDF text lines, factored out so layout behavior can be tested
 /// independently from PDF serialization details.
-fn report_lines(findings: &[Finding], tested: &TestedSurface) -> Vec<(String, f32)> {
-    let mut lines: Vec<(String, f32)> = vec![
-        ("RIFTLOCK SECURITY REPORT".to_string(), 16.0),
+fn report_lines(
+    findings: &[Finding],
+    tested: &TestedSurface,
+    status: Option<&str>,
+) -> Vec<(String, f32)> {
+    let mut lines: Vec<(String, f32)> = vec![("RIFTLOCK SECURITY REPORT".to_string(), 16.0)];
+    if let Some(status) = status {
+        lines.push((format!("Scan status: {status}"), 10.0));
+        if status.contains("INCOMPLETE") {
+            lines.push((
+                "INCOMPLETE COVERAGE - some checks were blocked, timed out or skipped; these results are partial."
+                    .to_string(),
+                10.0,
+            ));
+        }
+    }
+    lines.extend([
         ("WE ALSO TESTED".to_string(), 12.0),
         (format!("Pages: {}", tested.page_count), 10.0),
-    ];
+    ]);
     for (label, entries) in [
         ("Pages", &tested.pages),
         ("Forms", &tested.forms),
@@ -138,9 +173,10 @@ fn report_lines(findings: &[Finding], tested: &TestedSurface) -> Vec<(String, f3
         for finding in findings {
             lines.push((
                 format!(
-                    "{} — {}: {}",
+                    "{} — {} (scanner: {}): {}",
                     crate::severity(finding),
                     crate::rule_id(finding.evidence()),
+                    crate::scanner_label(finding),
                     crate::details(finding)
                 ),
                 10.0,
@@ -201,7 +237,7 @@ mod tests {
                 "http://192.168.21.8:3001/api/Products".into(),
             ],
         };
-        let lines = report_lines(&[], &tested);
+        let lines = report_lines(&[], &tested, None);
         let text: Vec<_> = lines.iter().map(|(line, _)| line.as_str()).collect();
         assert!(text.contains(&"  http://192.168.21.8:3001/api/Products"));
         assert!(text.contains(&"  http://192.168.21.8:3001/api/Challenges/?key=nftMintChallenge"));

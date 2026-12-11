@@ -27,6 +27,9 @@ fn to_markdown_inner(findings: &[Finding], status: Option<&str>) -> String {
     let mut out = String::from("# RIFTLOCK SECURITY REPORT\n\n");
     if let Some(status) = status {
         out.push_str(&format!("**Scan status: {status}**\n\n"));
+        if status.contains("INCOMPLETE") {
+            out.push_str("> **INCOMPLETE COVERAGE** - some checks were blocked, timed out or skipped; these results are partial.\n\n");
+        }
     }
     out.push_str("## Summary\n\n");
     out.push_str("| Severity | Count |\n|---|---|\n");
@@ -49,10 +52,11 @@ fn to_markdown_inner(findings: &[Finding], status: Option<&str>) -> String {
         // fence can then never be closed early by evidence text.
         let fence = "`".repeat(longest_backtick_run(&details).max(2) + 1);
         out.push_str(&format!(
-            "### {}. **{}** — {}\n\n{fence}json\n{details}\n{fence}\n\n",
+            "### {}. **{}** — {} (scanner: {})\n\n{fence}json\n{details}\n{fence}\n\n",
             i + 1,
             crate::severity(finding),
             crate::rule_id(finding.evidence()),
+            crate::scanner_label(finding),
         ));
     }
     out
@@ -99,6 +103,22 @@ mod tests {
         assert!(out.contains("LeakedSecret"));
         assert!(out.contains("SecurityMisconfiguration"));
         assert_eq!(out.matches("### ").count(), 2);
+    }
+
+    #[test]
+    fn incomplete_coverage_and_scanner_provenance_render() {
+        let mut finding = make(Evidence::SecurityMisconfiguration {
+            url: "https://x/".into(),
+            issue: "missing_csp".into(),
+            severity: "Low".into(),
+        });
+        finding.set_scanner("Generic");
+        let out = to_markdown_with_status(
+            std::slice::from_ref(&finding),
+            "FINDINGS + INCOMPLETE COVERAGE",
+        );
+        assert!(out.contains("> **INCOMPLETE COVERAGE**"));
+        assert!(out.contains("(scanner: Generic)"));
     }
 
     #[test]

@@ -1744,14 +1744,17 @@ async fn run_scanners(
     .await;
     for slot in slots {
         match slot {
-            Some(Ok(fs)) => {
+            Some((name, Ok(mut fs))) => {
                 ok_results += 1;
                 if fs.is_empty() {
                     clean += 1;
                 }
+                for finding in &mut fs {
+                    finding.set_scanner(name);
+                }
                 findings.extend(fs);
             }
-            Some(Err(riftlock_core::ScanError::Scope(_))) => {
+            Some((_, Err(riftlock_core::ScanError::Scope(_)))) => {
                 // The run target is validated before discovery and scanning.
                 // A scope error that escapes an engine is an engine-level
                 // rejection; keep it visible as incomplete coverage without
@@ -1760,10 +1763,10 @@ async fn run_scanners(
             }
             // Not-applicable engines are skipped, not failed. Every other
             // engine error remains a failed check without aborting the scan.
-            Some(Err(error)) if engine_error_counts_as_failure(&error) => {
+            Some((_, Err(error))) if engine_error_counts_as_failure(&error) => {
                 failures += 1;
             }
-            Some(Err(_)) => {}
+            Some((_, Err(_))) => {}
             // An empty slot is a scanner whose task panicked: the JoinSet
             // isolated it, the remaining scanners' coverage still stands.
             None => {
@@ -1776,7 +1779,11 @@ async fn run_scanners(
     if let Some(ck) = checkpoint.as_deref() {
         findings.extend(restore_findings(&ck.findings, lab_guard.as_ref()));
     }
-    findings.extend(restore_findings(&streamed, lab_guard.as_ref()));
+    let mut streamed_findings = restore_findings(&streamed, lab_guard.as_ref());
+    for finding in &mut streamed_findings {
+        finding.set_scanner("Generic");
+    }
+    findings.extend(streamed_findings);
     // No engine produced a result: the run is still reported (its final
     // analysis must stay visible) and stays INCOMPLETE, but never CLEAN.
     if ok_results == 0 && failures > 0 {
@@ -1798,11 +1805,12 @@ async fn run_scanners(
         Ok(Ok(matches)) => {
             let _ = fingerprint_check.finish(riftlock_core::CheckState::Completed);
             for m in matches {
-                if let Ok(f) = riftlock_core::ProofGate::admit(Evidence::TechFingerprint {
+                if let Ok(mut f) = riftlock_core::ProofGate::admit(Evidence::TechFingerprint {
                     technology: m.technology,
                     version: m.version,
                     confidence: m.confidence,
                 }) {
+                    f.set_scanner("Fingerprint");
                     findings.push(f);
                 }
             }
@@ -2078,8 +2086,13 @@ async fn drain_scans(
     mut checkpoint: Option<&mut Checkpoint>,
     mut events: tokio::sync::mpsc::Receiver<GenericEvent>,
     lifecycle: bool,
-) -> (Vec<Option<ScanResult>>, Vec<Evidence>, usize, Vec<String>) {
-    let mut slots: Vec<Option<ScanResult>> = (0..total).map(|_| None).collect();
+) -> (
+    Vec<Option<(&'static str, ScanResult)>>,
+    Vec<Evidence>,
+    usize,
+    Vec<String>,
+) {
+    let mut slots: Vec<Option<(&'static str, ScanResult)>> = (0..total).map(|_| None).collect();
     let mut streamed = Vec::new();
     let mut expected: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -2141,7 +2154,7 @@ async fn drain_scans(
                             Some(Err(e)) => cp.record_failed(name, &e.to_string()),
                         }
                     }
-                    slots[idx] = result;
+                    slots[idx] = result.map(|result| (name, result));
                 }
             }
             event = events.recv(), if events_open => {
@@ -2527,7 +2540,10 @@ async fn scan_cmd(url: &str, mut opts: ScanOptions<'_>) -> i32 {
         Ok(result) => result,
         Err(code) => return code,
     };
-    let chains = riftlock_engine::ChainBuilder::build(&findings);
+    let mut chains = riftlock_engine::ChainBuilder::build(&findings);
+    for chain in &mut chains {
+        chain.set_scanner("ChainBuilder");
+    }
     // What the engines classified but could not verify, keyed by URL. Read
     // from the run-wide ledger before it is reduced to counters.
     let untested_surface = scan_coverage.endpoint_records();
@@ -2697,13 +2713,14 @@ async fn scan_cmd(url: &str, mut opts: ScanOptions<'_>) -> i32 {
                 has_findings: state.verdict.has_findings(),
             };
             let tested = ui::final_report::tested_surface(&report);
-            let bytes = match riftlock_report::to_pdf(&all, &tested) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return EXIT_ERROR;
-                }
-            };
+            let bytes =
+                match riftlock_report::to_pdf_with_status(&all, &tested, state.status_label()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return EXIT_ERROR;
+                    }
+                };
             if let Err(e) = std::fs::write(path, bytes) {
                 eprintln!("error: cannot write {path}: {e}");
                 return EXIT_ERROR;
@@ -2941,7 +2958,10 @@ async fn audit_cmd(url: &str, scope_file: Option<String>, godmode: bool) -> i32 
         Ok((f, ..)) => f,
         Err(code) => return code,
     };
-    let chains = riftlock_engine::ChainBuilder::build(&findings);
+    let mut chains = riftlock_engine::ChainBuilder::build(&findings);
+    for chain in &mut chains {
+        chain.set_scanner("ChainBuilder");
+    }
     let report = riftlock_report::to_sarif(
         &findings
             .iter()
@@ -3370,7 +3390,7 @@ mod tests {
         let (slots, _, _, _) = drain_scans(set, 1, None, events, false).await;
         let engines_failed = slots
             .iter()
-            .filter_map(|slot| slot.as_ref()?.as_ref().err())
+            .filter_map(|slot| slot.as_ref()?.1.as_ref().err())
             .filter(|error| engine_error_counts_as_failure(error))
             .count();
         assert_eq!(engines_failed, 0);
@@ -3612,7 +3632,7 @@ mod tests {
         let (slots, _, _, _) = drain_scans(set, 3, None, rx, false).await;
         let failures = slots
             .iter()
-            .filter(|slot| matches!(slot, Some(Err(_))))
+            .filter(|slot| matches!(slot, Some((_, Err(_)))))
             .count();
         assert_eq!(failures, 3);
         let state = ui::lifecycle::RunState::new(0, failures, Default::default());
@@ -4160,7 +4180,7 @@ mod tests {
         let (slots, streamed, planned, unreached) =
             drain_scans(set, 1, Some(&mut checkpoint), events, false).await;
 
-        assert!(matches!(slots[0], Some(Err(ScanError::Io(_)))));
+        assert!(matches!(&slots[0], Some((_, Err(ScanError::Io(_))))));
         assert_eq!(streamed, vec![evidence.clone()]);
         assert_eq!(planned, 2);
         assert_eq!(unreached, vec!["https://example.test/api/users"]);
@@ -4210,7 +4230,7 @@ mod tests {
         assert!(tx.is_closed());
         let mut findings = Vec::new();
         for slot in slots.into_iter().flatten() {
-            findings.extend(slot.expect("scan"));
+            findings.extend(slot.1.expect("scan"));
         }
         assert_eq!(findings.len(), 55);
         findings.extend(restore_findings(&streamed, None));

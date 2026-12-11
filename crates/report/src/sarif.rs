@@ -28,6 +28,11 @@ pub fn to_sarif(findings: &[Finding]) -> String {
         if !rules.iter().any(|r| r.id == id) {
             rules.push(sarif::ReportingDescriptor::builder().id(id).build());
         }
+        let mut properties = sarif::PropertyBag::builder().build();
+        properties.additional_properties.insert(
+            "scanner".to_owned(),
+            serde_json::Value::String(crate::scanner_label(finding).to_owned()),
+        );
         results.push(
             sarif::Result::builder()
                 .rule_id(id)
@@ -37,6 +42,7 @@ pub fn to_sarif(findings: &[Finding]) -> String {
                     _ => sarif::ResultLevel::Note,
                 })
                 .message(message(finding).as_str())
+                .properties(properties)
                 .build(),
         );
     }
@@ -67,6 +73,7 @@ pub fn to_sarif_with_status(findings: &[Finding], status: &str) -> String {
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         props["scanStatus"] = serde_json::Value::String(status.to_owned());
+        props["incompleteCoverage"] = serde_json::Value::Bool(status.contains("INCOMPLETE"));
         run.insert("properties".to_owned(), props);
     }
     serde_json::to_string_pretty(&doc).unwrap_or_default()

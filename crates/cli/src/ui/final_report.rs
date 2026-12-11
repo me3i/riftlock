@@ -32,8 +32,10 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
     let heavy_rule = "=".repeat(width);
     let light_rule = "-".repeat(width);
     let summary = summarize(report.findings);
-    let mut urgent: BTreeMap<String, (String, BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
+    let mut urgent: BTreeMap<
+        String,
+        (String, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>),
+    > = BTreeMap::new();
     for finding in report.findings {
         if !is_urgent_finding(finding) {
             continue;
@@ -48,11 +50,19 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
         let reference = evidence_reference(&body)
             .map(|value| full_url(report.target, value))
             .unwrap_or_else(|| full_url(report.target, "/"));
-        let group = urgent
-            .entry(title)
-            .or_insert_with(|| (variant.clone(), BTreeSet::new(), BTreeSet::new()));
+        let group = urgent.entry(title).or_insert_with(|| {
+            (
+                variant.clone(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            )
+        });
         group.1.insert(variant);
         group.2.insert(reference);
+        group
+            .3
+            .insert(riftlock_report::scanner_label(finding).to_owned());
     }
 
     let urgent_count = urgent.len();
@@ -68,6 +78,11 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
         heavy_rule.clone(),
     ];
 
+    if report.incomplete_coverage {
+        lines.push(failure(
+            "[!] INCOMPLETE COVERAGE - some checks were blocked, timed out or skipped; these results are partial.",
+        ));
+    }
     if urgent_count > 0 {
         let (problem_label, verb) = if summary.urgent_group_count == 1 {
             ("PROBLEM", "NEEDS")
@@ -96,9 +111,13 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
     if urgent.is_empty() {
         lines.push("(none)".into());
     } else {
-        for (index, (title, (variant, _, urls))) in urgent.iter().enumerate() {
+        for (index, (title, (variant, _, urls, scanners))) in urgent.iter().enumerate() {
             lines.push(format!("-- PROBLEM {} of {} --", index + 1, urgent_count));
             lines.push(format!("Issue: {title}"));
+            lines.push(format!(
+                "Found by: {}",
+                scanners.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
             let (meaning, impact, action) = plain_details(variant);
             lines.push("What this means".into());
             lines.extend(wrap_words(meaning, width));
@@ -131,6 +150,15 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
     } else {
         for group in &summary.follow_up {
             lines.push(format!("- {} ({})", group.label, group.count));
+            lines.push(format!(
+                "  Found by: {}",
+                group
+                    .scanners
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
             lines.extend(wrap_words(&format!("  Effect: {}", group.effect), width));
         }
     }
@@ -511,6 +539,11 @@ mod tests {
     use riftlock_core::{severity_of, ProofGate, Severity, SourceKind};
     use riftlock_report::{follow_up_effect, follow_up_title};
 
+    // The status text may carry ANSI color when a parallel test enables it.
+    fn is_scan_status(line: &str, status: &str) -> bool {
+        line.starts_with("Scan status:") && status.split(' ').all(|word| line.contains(word))
+    }
+
     fn render_for(findings: &[Finding]) -> Vec<String> {
         render_for_with_verdict(
             findings,
@@ -576,7 +609,7 @@ mod tests {
             .any(|line| line.contains("[--] CHECK WHEN YOU CAN (0 items)")));
         assert!(redirect_report
             .iter()
-            .any(|line| line.contains("Scan status: FINDINGS")));
+            .any(|line| is_scan_status(line, "FINDINGS")));
         assert!(!redirect_report
             .iter()
             .any(|line| line.contains("(partial coverage)")));
@@ -595,7 +628,7 @@ mod tests {
             .any(|line| line.contains("NO URGENT ISSUES - 1 minor items to review.")));
         assert!(minor_report
             .iter()
-            .any(|line| line.contains("Scan status: FINDINGS")));
+            .any(|line| is_scan_status(line, "FINDINGS")));
         assert!(minor_report
             .iter()
             .any(|line| line.contains("[--] CHECK WHEN YOU CAN (1 thing)")));
@@ -704,7 +737,7 @@ mod tests {
             .any(|line| line.contains("[!!] FIX THESE FIRST (1 issues, 1 findings)")));
         assert!(high_report
             .iter()
-            .any(|line| line.contains("Scan status: FINDINGS")));
+            .any(|line| is_scan_status(line, "FINDINGS")));
 
         let second_high = ProofGate::admit(Evidence::AuthBypass {
             endpoint: "https://example.test/admin".into(),
@@ -725,7 +758,7 @@ mod tests {
             .any(|line| line.contains("YOUR SITE LOOKS CLEAN - no issues found.")));
         assert!(clean_report
             .iter()
-            .any(|line| line.contains("Scan status: NO FINDINGS")));
+            .any(|line| is_scan_status(line, "NO FINDINGS")));
         assert!(!clean_report.iter().any(|line| line.contains(
             "Some pages were blocked by the site's firewall, required a login, or timed out and could not be tested."
         )));
@@ -744,7 +777,7 @@ mod tests {
         );
         assert!(findings_partial
             .iter()
-            .any(|line| { line.contains("Scan status: FINDINGS (partial coverage)") }));
+            .any(|line| { is_scan_status(line, "FINDINGS (partial coverage)") }));
         assert!(findings_partial.iter().any(|line| line.contains(
             "Some pages were blocked by the site's firewall, required a login, or timed out and could not be tested."
         )));
@@ -784,6 +817,42 @@ mod tests {
         assert!(report.contains("[!!] FIX THESE FIRST (1 issues, 3 findings)"));
         assert!(report.contains("-- PROBLEM 1 of 1 --"));
         assert!(!report.contains("3 PROBLEMS"));
+    }
+
+    #[test]
+    fn incomplete_coverage_is_prominent_before_the_summary() {
+        let lines = render_for_with_verdict(&[], &ScanCoverage::default(), true, false);
+        let banner = lines
+            .iter()
+            .position(|line| line.contains("INCOMPLETE COVERAGE"))
+            .expect("incomplete-coverage banner");
+        let summary = lines
+            .iter()
+            .position(|line| line.contains("YOUR SITE LOOKS CLEAN"))
+            .expect("summary headline");
+        assert!(banner < summary, "banner must precede the findings summary");
+        assert!(lines
+            .iter()
+            .any(|line| is_scan_status(line, "NO FINDINGS (partial coverage)")));
+    }
+
+    #[test]
+    fn findings_name_the_scanner_that_found_them() {
+        let mut urgent = ProofGate::admit(Evidence::OpenRedirect {
+            url: "https://example.test/redirect".into(),
+            param: "next".into(),
+        })
+        .expect("redirect evidence admitted");
+        urgent.set_scanner("Generic");
+        let mut minor = ProofGate::admit(Evidence::CsrfMissingToken {
+            url: "https://example.test/form".into(),
+            form_action: "/submit".into(),
+        })
+        .expect("minor evidence admitted");
+        minor.set_scanner("Auth");
+        let lines = render_for(&[urgent, minor]);
+        assert!(lines.iter().any(|line| line.contains("Found by: Generic")));
+        assert!(lines.iter().any(|line| line.contains("Found by: Auth")));
     }
 
     #[test]

@@ -104,15 +104,16 @@ fn to_html_inner(
             ""
         };
         rows.push_str(&format!(
-            "<tr><td><span class=\"severity-chip sev-{class}\">{}</span></td><td>{label}{passive_title}</td><td class=\"details\">{}</td></tr>\n",
+            "<tr><td><span class=\"severity-chip sev-{class}\">{}</span></td><td>{label}{passive_title}</td><td class=\"scanner\">{}</td><td class=\"details\">{}</td></tr>\n",
             esc(sev),
+            esc(crate::scanner_label(finding)),
             esc(&crate::details(finding)),
         ));
     }
     let body = if findings.is_empty() {
         "<p class=\"clean\">No findings were reported for this scan.</p>".to_string()
     } else {
-        format!("<table>\n<tr><th>Severity</th><th>Rule</th><th>Details</th></tr>\n{rows}</table>")
+        format!("<table>\n<tr><th>Severity</th><th>Rule</th><th>Scanner</th><th>Details</th></tr>\n{rows}</table>")
     };
 
     let summary = context.map_or_else(|| crate::summarize(findings), |ctx| ctx.summary.clone());
@@ -120,14 +121,23 @@ fn to_html_inner(
     // When a context supplies the scan status it also supplies the ABOUT
     // THIS SCAN section, so the legacy top status lines are omitted to keep
     // each statement in one place.
-    let status_block = if context.is_some() {
-        String::new()
+    let status_block = if let Some(ctx) = context {
+        if ctx.incomplete_coverage {
+            "<p class=\"coverage-warning\">[!] INCOMPLETE COVERAGE - some checks were blocked, timed out or skipped; these results are partial.</p>\n".to_string()
+        } else {
+            String::new()
+        }
     } else {
         format!(
-            "{}{}",
+            "{}{}{}",
             status
                 .map(|value| format!("<p class=\"scan-status\">Scan status: {}</p>\n", esc(value)))
                 .unwrap_or_default(),
+            if status.is_some_and(|value| value.contains("INCOMPLETE")) {
+                "<p class=\"coverage-warning\">[!] INCOMPLETE COVERAGE - some checks were blocked, timed out or skipped; these results are partial.</p>\n"
+            } else {
+                ""
+            },
             if has_potential {
                 "<p class=\"scan-status\">Some findings are based on passive observation and may need manual verification.</p>\n"
             } else {
@@ -145,9 +155,10 @@ fn to_html_inner(
             .iter()
             .map(|group| {
                 format!(
-                    "<div class=\"check-block\"><div class=\"check-label\">{} ({})</div><div class=\"check-effect\">{}</div></div>\n",
+                    "<div class=\"check-block\"><div class=\"check-label\">{} ({})</div><div class=\"check-effect\">Found by: {} — {}</div></div>\n",
                     esc(&group.label),
                     group.count,
+                    esc(&group.scanners.iter().cloned().collect::<Vec<_>>().join(", ")),
                     esc(group.effect),
                 )
             })
@@ -313,6 +324,11 @@ fn to_html_inner(
                                  margin-right: 10px; background: var(--info); content: "";
                                  vertical-align: -3px; }}
   .scan-status, .clean {{ color: var(--text); }}
+  .coverage-warning {{
+    margin: 20px 0 0; padding: 10px 14px; border-left: 4px solid var(--accent);
+    background: #fdf0f0; color: var(--accent); font-weight: 700;
+  }}
+  .scanner {{ color: var(--muted); font: 12px ui-monospace, "SF Mono", Menlo, monospace; }}
   .tested-count {{ margin: 0; }}
   .tested-label {{ margin: 14px 0 4px; color: var(--muted); font-weight: 600; }}
   .tested-list {{ margin: 0; padding-left: 20px; }}
@@ -459,6 +475,34 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_coverage_and_scanner_provenance_render() {
+        let mut finding = make(Evidence::SecurityMisconfiguration {
+            url: "https://x/".into(),
+            issue: "missing_csp".into(),
+            severity: "Low".into(),
+        });
+        finding.set_scanner("Misconfig");
+        let summary = crate::summarize(std::slice::from_ref(&finding));
+        let tested = TestedSurface {
+            page_count: 1,
+            pages: Vec::new(),
+            forms: Vec::new(),
+            apis: Vec::new(),
+        };
+        let context = HtmlContext {
+            summary: &summary,
+            incomplete_coverage: true,
+            has_findings: true,
+            tested: &tested,
+            auth_required: 0,
+            timed_out: 0,
+        };
+        let out = to_html_with_context(std::slice::from_ref(&finding), &context);
+        assert!(out.contains("INCOMPLETE COVERAGE"));
+        assert!(out.contains("<td class=\"scanner\">Misconfig</td>"));
+    }
+
+    #[test]
     fn attacker_controlled_details_are_escaped() {
         let f = make(Evidence::UnauthenticatedRead {
             endpoint: "https://x/<script>alert(1)</script>".into(),
@@ -493,7 +537,7 @@ mod tests {
         };
         let out = to_html_with_context(std::slice::from_ref(&finding), &context);
         assert!(out.contains(
-            "<div class=\"check-block\"><div class=\"check-label\">Missing security headers (1)</div><div class=\"check-effect\">Browsers have fewer defenses against some attacks. Easy to fix.</div></div>"
+            "<div class=\"check-block\"><div class=\"check-label\">Missing security headers (1)</div><div class=\"check-effect\">Found by: unknown — Browsers have fewer defenses against some attacks. Easy to fix.</div></div>"
         ));
         assert!(out.contains("<p class=\"tested-count\">Pages: 4</p>"));
         assert!(out.contains("<p class=\"tested-label\">APIs:</p>"));

@@ -28,6 +28,8 @@ pub enum Confidence {
 pub struct Finding {
     evidence: Evidence,
     confidence: Confidence,
+    #[serde(default)]
+    scanner: Option<String>,
 }
 
 impl Finding {
@@ -40,6 +42,17 @@ impl Finding {
     #[must_use]
     pub fn confidence(&self) -> Confidence {
         self.confidence
+    }
+
+    /// Scanner engine that produced this finding, when known.
+    #[must_use]
+    pub fn scanner(&self) -> Option<&str> {
+        self.scanner.as_deref()
+    }
+
+    /// Attach scanner attribution while findings are merged by the CLI.
+    pub fn set_scanner(&mut self, scanner: &str) {
+        self.scanner = Some(scanner.to_owned());
     }
 }
 
@@ -110,6 +123,7 @@ impl ProofGate {
             Evidence::Chain { steps, .. } if steps.iter().all(|s| !s.is_empty()) => Ok(Finding {
                 evidence,
                 confidence: Confidence::Confirmed,
+                scanner: None,
             }),
             // Static client-side matches are signals, not executable proof.
             Evidence::ClientSideFlaw { .. } => Err(ProofError::Heuristic),
@@ -129,6 +143,7 @@ impl ProofGate {
                     | crate::types::ProvenanceKind::ActivelyVerified => Confidence::Confirmed,
                 },
                 evidence,
+                scanner: None,
             }),
         }
     }
@@ -145,6 +160,7 @@ impl ProofGate {
             | Evidence::MassAssignment { .. } => Ok(Finding {
                 evidence,
                 confidence: Confidence::Confirmed,
+                scanner: None,
             }),
             _ => Err(ProofError::Heuristic),
         }
@@ -172,6 +188,7 @@ impl ProofGate {
                 Ok(Finding {
                     evidence,
                     confidence: Confidence::High,
+                    scanner: None,
                 })
             } else {
                 Err(ProofError::Heuristic)

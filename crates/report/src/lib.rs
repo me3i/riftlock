@@ -11,7 +11,7 @@ pub use html::{to_html, to_html_with_context, to_html_with_status, HtmlContext, 
 pub use markdown::{to_markdown, to_markdown_with_status};
 pub use metadata::{ScanMetadata, REPORT_SCHEMA_VERSION};
 pub use ndjson::to_ndjson;
-pub use pdf::{to_pdf, PdfError};
+pub use pdf::{to_pdf, to_pdf_with_status, PdfError};
 pub use sarif::{to_sarif, to_sarif_with_status};
 
 use riftlock_core::{severity_for, Confidence, Evidence, Finding, Severity, SourceKind};
@@ -29,6 +29,7 @@ pub fn finding_details(finding: &Finding) -> serde_json::Value {
     serde_json::json!({
         "evidence": finding.evidence(),
         "confidence": finding.confidence(),
+        "scanner": finding.scanner(),
         "provenance": finding.evidence().provenance(),
     })
 }
@@ -127,6 +128,8 @@ pub struct FollowUpGroup {
     pub count: usize,
     /// One-sentence consequence shown under the label.
     pub effect: &'static str,
+    /// Scanner engines that produced findings in this group.
+    pub scanners: BTreeSet<String>,
 }
 
 /// Grouping shared by the terminal and HTML renderers. Keeping it here
@@ -145,10 +148,17 @@ pub struct ReportSummary {
     pub has_potential: bool,
 }
 
+/// Scanner engine that produced a finding, or `unknown` when the producer
+/// was not recorded (e.g. legacy output or a checkpoint-restored finding).
+#[must_use]
+pub fn scanner_label(finding: &Finding) -> &str {
+    finding.scanner().unwrap_or("unknown")
+}
+
 /// Build the shared finding summary without any presentation formatting.
 #[must_use]
 pub fn summarize(findings: &[Finding]) -> ReportSummary {
-    let mut follow_up: BTreeMap<String, (usize, &'static str)> = BTreeMap::new();
+    let mut follow_up: BTreeMap<String, (usize, &'static str, BTreeSet<String>)> = BTreeMap::new();
     let mut urgent_groups = BTreeSet::<String>::new();
     let mut urgent_count = 0usize;
     let mut has_potential = false;
@@ -173,14 +183,19 @@ pub fn summarize(findings: &[Finding]) -> ReportSummary {
         } else {
             follow_up_effect(variant)
         };
-        follow_up.entry(label).or_insert((0, effect)).0 += 1;
+        let group = follow_up
+            .entry(label)
+            .or_insert((0, effect, BTreeSet::new()));
+        group.0 += 1;
+        group.2.insert(scanner_label(finding).to_owned());
     }
     let follow_up: Vec<FollowUpGroup> = follow_up
         .into_iter()
-        .map(|(label, (count, effect))| FollowUpGroup {
+        .map(|(label, (count, effect, scanners))| FollowUpGroup {
             label,
             count,
             effect,
+            scanners,
         })
         .collect();
     let minor_count = follow_up.iter().map(|group| group.count).sum();
