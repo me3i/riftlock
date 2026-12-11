@@ -52,7 +52,7 @@ banner() {
 
 # One line, redrawn in place: bar + percent + MB when the size is known.
 bar_line() { # <bytes-done> <bytes-total; 0 = unknown>
-  local done=$1 total=$2 width=24 fill=0 pct i line=
+  local done=$1 total=$2 width=24 fill=0 pct i line= spin_i=${SPIN_I:-0}
   if ((total > 0)); then
     pct=$((done * 100 / total)); ((pct > 100)) && pct=100
     fill=$((pct * width / 100))
@@ -67,9 +67,11 @@ bar_line() { # <bytes-done> <bytes-total; 0 = unknown>
       $((total / 1048576)) $((total % 1048576 * 10 / 1048576)) "$C_RESET"
   else
     local spin=(⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷)
+    spin_i=${SPIN_I:-0}
     printf '\r  %s%s%s %s%d.%d MB downloaded%s\033[K' \
-      "$C_RED" "${spin[$((${#spin[@]} - 1))]}" "$C_RESET" "$C_DIM" \
+      "$C_RED" "${spin[$spin_i]}" "$C_RESET" "$C_DIM" \
       $((done / 1048576)) $((done % 1048576 * 10 / 1048576)) "$C_RESET"
+    SPIN_I=$(((spin_i + 1) % ${#spin[@]}))
   fi
 }
 
