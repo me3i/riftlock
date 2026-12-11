@@ -4,9 +4,18 @@ set -euo pipefail
 REPO="me3i/riftlock"
 INSTALL_DIR="${RIFTLOCK_INSTALL_DIR:-/usr/local/bin}"
 
-info() { printf '\033[1;32m[+]\033[0m %s\n' "$1"; }
-warn() { printf '\033[1;33m[!]\033[0m %s\n' "$1" >&2; }
-fail() { printf '\033[1;31m[-] Error:\033[0m %s\n' "$1" >&2; exit 1; }
+# Colour and motion only when stdout is a terminal; piped logs stay plain.
+if [[ -t 1 ]]; then
+  TTY=1
+  C_RED=$'\033[1;38;5;196m'; C_GREEN=$'\033[1;32m'; C_YELLOW=$'\033[1;33m'
+  C_DIM=$'\033[2m'; C_RESET=$'\033[0m'
+else
+  TTY=0; C_RED=; C_GREEN=; C_YELLOW=; C_DIM=; C_RESET=
+fi
+
+info() { printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
+warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
+fail() { printf '%s[-] Error:%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; exit 1; }
 
 have_cargo() { command -v cargo >/dev/null 2>&1; }
 have_cc() { command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; }
@@ -20,6 +29,78 @@ download() { # download <url> <output>
   else
     fail "curl or wget is required to download files."
   fi
+}
+
+# One-shot wordmark with a scan sweep that settles into a divider.
+banner() {
+  [[ "$TTY" == 1 ]] || return 0
+  local width=24 i j row
+  printf '\n  %sR I F T L O C K%s\n' "$C_RED" "$C_RESET"
+  printf '  %sfind the gap · prove the exposure%s\n' "$C_DIM" "$C_RESET"
+  for ((i = 0; i < width; i++)); do
+    row=
+    for ((j = 0; j < width; j++)); do
+      if ((j == i)); then row+='▰'; else row+='▱'; fi
+    done
+    printf '\r  %s%s%s' "$C_RED" "$row" "$C_RESET"
+    sleep 0.02
+  done
+  printf '\r  %s' "$C_DIM"
+  for ((j = 0; j < width; j++)); do printf '─'; done
+  printf '%s\n\n' "$C_RESET"
+}
+
+# One line, redrawn in place: bar + percent + MB when the size is known.
+bar_line() { # <bytes-done> <bytes-total; 0 = unknown>
+  local done=$1 total=$2 width=24 fill=0 pct i line=
+  if ((total > 0)); then
+    pct=$((done * 100 / total)); ((pct > 100)) && pct=100
+    fill=$((pct * width / 100))
+  fi
+  for ((i = 0; i < width; i++)); do
+    if ((i < fill)); then line+='▰'; else line+='▱'; fi
+  done
+  if ((total > 0)); then
+    printf '\r  %s%s%s %3d%%  %s%d.%d / %d.%d MB%s\033[K' \
+      "$C_RED" "$line" "$C_RESET" "$pct" "$C_DIM" \
+      $((done / 1048576)) $((done % 1048576 * 10 / 1048576)) \
+      $((total / 1048576)) $((total % 1048576 * 10 / 1048576)) "$C_RESET"
+  else
+    local spin=(⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷)
+    printf '\r  %s%s%s %s%d.%d MB downloaded%s\033[K' \
+      "$C_RED" "${spin[$((${#spin[@]} - 1))]}" "$C_RESET" "$C_DIM" \
+      $((done / 1048576)) $((done % 1048576 * 10 / 1048576)) "$C_RESET"
+  fi
+}
+
+# Background the transfer and poll the partial file, so the bar is ours.
+download_with_progress() { # <url> <output>
+  local url=$1 out=$2 total=0 rc=0 pid size
+  total=$(curl -fsIL --proto '=https' --tlsv1.2 --max-time 20 "$url" 2>/dev/null \
+    | tr -d '\r' | awk 'tolower($1) == "content-length:" { v = $2 } END { print v + 0 }')
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --proto '=https' --tlsv1.2 --retry 5 --connect-timeout 15 -s "$url" -o "$out" &
+  else
+    wget -q "$url" -O "$out" &
+  fi
+  pid=$!
+  DL_PID=$pid
+  if [[ "$TTY" == 1 ]]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      size=$(stat -c%s "$out" 2>/dev/null || printf 0)
+      [[ "$size" =~ ^[0-9]+$ ]] || size=0
+      bar_line "$size" "$total"
+      sleep 0.08
+    done
+    wait "$pid" && rc=0 || rc=$?
+    size=$(stat -c%s "$out" 2>/dev/null || printf 0)
+    ((rc == 0 && total > 0)) && bar_line "$total" "$total" || bar_line "$size" "$total"
+    printf '\n'
+  else
+    wait "$pid" && rc=0 || rc=$?
+  fi
+  DL_PID=
+  return "$rc"
 }
 
 install_rust() {
@@ -106,6 +187,7 @@ esac
 TARGET="${ARCH}-unknown-linux-musl"
 ASSET="riftlock-${TARGET}"
 
+banner
 info "Detecting architecture... Linux ${ARCH}"
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
@@ -116,7 +198,8 @@ else
 fi
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
+DL_PID=""
+trap '[[ -n "$DL_PID" ]] && kill "$DL_PID" 2>/dev/null; rm -rf -- "$WORK_DIR"' EXIT
 BINARY="$WORK_DIR/$ASSET"
 CHECKSUM_FILE=""
 
@@ -130,10 +213,8 @@ else
   info "Fetching latest release..."
   BASE_URL="https://github.com/${REPO}/releases/latest/download"
   DOWNLOAD_FAILED=0
-  if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 5 --connect-timeout 15 --progress-bar "$BASE_URL/$ASSET" -o "$BINARY" || DOWNLOAD_FAILED=1
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q "$BASE_URL/$ASSET" -O "$BINARY" || DOWNLOAD_FAILED=1
+  if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+    download_with_progress "$BASE_URL/$ASSET" "$BINARY" || DOWNLOAD_FAILED=1
   else
     fail "curl or wget is required to download a release."
   fi
@@ -185,7 +266,11 @@ fi
 
 [[ -n "$INSTALL_DIR" ]] || fail "RIFTLOCK_INSTALL_DIR cannot be empty."
 DEST="$INSTALL_DIR/riftlock"
-info "Installing to ${INSTALL_DIR}..."
+if [[ -e "$DEST" ]]; then
+  info "Updating existing install in ${INSTALL_DIR}..."
+else
+  info "Installing to ${INSTALL_DIR}..."
+fi
 if [[ -d "$INSTALL_DIR" && -w "$INSTALL_DIR" ]]; then
   install -D -m 0755 -- "$BINARY" "$DEST"
 else
@@ -195,7 +280,12 @@ else
     || fail "Installation to $DEST failed."
 fi
 
-printf '\033[1;32m[✓]\033[0m Riftlock installed: %s\n' "$DEST"
+VERSION="$("$DEST" --version 2>/dev/null | awk 'NF { last = $NF } END { print last }')" || VERSION=
+if [[ -n "$VERSION" ]]; then
+  printf '%s[✓]%s Riftlock %s installed: %s\n' "$C_GREEN" "$C_RESET" "$VERSION" "$DEST"
+else
+  printf '%s[✓]%s Riftlock installed: %s\n' "$C_GREEN" "$C_RESET" "$DEST"
+fi
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;
   *) warn "$INSTALL_DIR is not in PATH. Add it to your shell profile to run 'riftlock' directly." ;;
