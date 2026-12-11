@@ -76,7 +76,7 @@ Everything in normal, plus a crawl and these checks:
 - **SQL injection** — error- and boolean-based; time-based only on ID-shaped parameters that do not reflect the probe
 - **Injection and traversal** — reflected XSS, SSTI, path traversal/LFI, SSRF, open redirect, command injection (proven by real command output)
 - **CSRF** — token presence on discovered forms
-- **Source and secret disclosure** — `.git`, `.env`, backups, source maps, dependency manifests and known-vulnerable pins
+- **Source and secret disclosure** — `.git`, `.env`, backups, source maps, dependency manifests and known-vulnerable pins, plus exposed credentials such as PEM private keys, JWTs and provider API keys
 - **Authorization bypass** — path normalization, JWT `alg:none`, OAuth open redirect/missing `state`, signed-URL tampering, cache deception, SSE and WebSocket auth desync
 - **Unauthenticated reads** — Supabase, Firebase, Appwrite and OpenAPI endpoints
 - **Client-side analysis** — DOM XSS sinks, `postMessage` handlers, secrets in web storage, SPA taint analysis
@@ -112,7 +112,7 @@ riftlock scan https://your-authorized-target.example
 
 `--bearer TOKEN` and `--cookie VALUE` send session credentials on scoped requests; both are sensitive. `--quiet` hides lifecycle progress and the final human summary, but never findings or reports.
 
-Run `riftlock --help`, `riftlock scan --help`, `riftlock audit --help`, or `riftlock fingerprint --help` for command options.
+Run `riftlock` with no arguments to print the command summary. Run `riftlock --help`, `riftlock scan --help`, `riftlock audit --help`, or `riftlock fingerprint --help` for command options.
 
 ## Scope and authorization
 
@@ -147,7 +147,7 @@ Supported `--format` values are `human` (default), `json`, `ndjson`, `sarif`, `h
 
 `--show-secrets` can reveal full credential values only in interactive human terminal output; avoid it on shared terminals.
 
-Exit status: `0` clean, `1` findings, `2` scan error or incomplete coverage, `3` scope/authorization refusal. Treat incomplete coverage as a non-clean result.
+Exit status: `0` clean, `1` findings, `2` scan error or incomplete coverage, `3` scope/authorization refusal. Treat incomplete coverage as a non-clean result. Reports itemize the surface left untested and name the scanner behind each finding.
 
 ## Build and test from source
 
