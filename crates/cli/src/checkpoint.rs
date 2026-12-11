@@ -11,7 +11,7 @@
 
 use riftlock_core::{Evidence, Finding};
 use riftlock_discovery::DiscoveredEndpoint;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -30,6 +30,52 @@ pub struct CheckpointConfig {
     pub scope_file: Option<String>,
     pub wordlist: Option<String>,
     pub godmode: bool,
+}
+
+/// Evidence plus the scanner responsible for a checkpointed finding.
+/// Missing scanner values in older checkpoints remain `None` and render as
+/// `unknown` after restoration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointFinding {
+    pub evidence: Evidence,
+    #[serde(default)]
+    pub scanner: Option<String>,
+}
+
+impl CheckpointFinding {
+    fn from_finding(finding: &Finding) -> Self {
+        Self {
+            evidence: finding.evidence().clone(),
+            scanner: finding.scanner().map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredFinding {
+    WithScanner(CheckpointFinding),
+    Legacy(Evidence),
+}
+
+fn deserialize_checkpoint_findings<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CheckpointFinding>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<StoredFinding>::deserialize(deserializer).map(|findings| {
+        findings
+            .into_iter()
+            .map(|stored| match stored {
+                StoredFinding::WithScanner(finding) => finding,
+                StoredFinding::Legacy(evidence) => CheckpointFinding {
+                    evidence,
+                    scanner: None,
+                },
+            })
+            .collect()
+    })
 }
 
 /// One scan run's crash-recovery state.
@@ -63,9 +109,11 @@ pub struct Checkpoint {
     pub completed_tasks: Vec<String>,
     /// Engines that failed or panicked, with the reason.
     pub failed_tasks: Vec<String>,
-    /// Evidence the completed engines produced — already gate-admitted,
-    /// redacted by construction; re-admitted through the gate on resume.
-    pub findings: Vec<Evidence>,
+    /// Findings produced by completed engines — evidence is redacted by
+    /// construction and re-admitted through the gate on resume. Scanner is
+    /// optional to read checkpoints written before scanner provenance existed.
+    #[serde(default, deserialize_with = "deserialize_checkpoint_findings")]
+    pub findings: Vec<CheckpointFinding>,
     /// Serialized keys of `findings`, rebuilt on load. An in-memory index so
     /// recording a streamed finding is a set lookup, never a scan.
     #[serde(skip)]
@@ -171,15 +219,25 @@ impl Checkpoint {
                 ck.checkpoint_version
             ));
         }
-        ck.finding_keys = ck.findings.iter().map(finding_key).collect();
+        ck.finding_keys = ck
+            .findings
+            .iter()
+            .map(|finding| finding_key(&finding.evidence))
+            .collect();
         // Merge findings streamed after the last full save; duplicates (the
         // first streamed finding also lands in the main document) collapse.
         let sidecar = Self::findings_path(scan_id);
         if let Ok(raw) = std::fs::read_to_string(&sidecar) {
             for line in raw.lines().filter(|line| !line.trim().is_empty()) {
-                match serde_json::from_str::<Evidence>(line) {
-                    Ok(evidence) => {
-                        ck.insert_finding(evidence);
+                match serde_json::from_str::<StoredFinding>(line) {
+                    Ok(StoredFinding::WithScanner(finding)) => {
+                        ck.insert_finding(finding);
+                    }
+                    Ok(StoredFinding::Legacy(evidence)) => {
+                        ck.insert_finding(CheckpointFinding {
+                            evidence,
+                            scanner: None,
+                        });
                     }
                     Err(e) => riftlock_core::logger::line(&format!(
                         "warning: skipping unreadable streamed finding in {}: {e}",
@@ -199,32 +257,43 @@ impl Checkpoint {
     }
 
     /// Add `evidence` unless already recorded.
-    fn insert_finding(&mut self, evidence: Evidence) {
-        if self.finding_keys.insert(finding_key(&evidence)) {
-            self.findings.push(evidence);
+    fn insert_finding(&mut self, finding: CheckpointFinding) {
+        if self.finding_keys.insert(finding_key(&finding.evidence)) {
+            self.findings.push(finding);
         }
     }
 
     /// Record an engine that ran to completion and checkpoint its findings.
     pub fn record_completed(&mut self, engine: &str, findings: &[Finding]) {
         self.completed_tasks.push(engine.to_owned());
-        for evidence in findings.iter().map(Finding::evidence) {
-            self.insert_finding(evidence.clone());
+        for finding in findings {
+            let mut stored = CheckpointFinding::from_finding(finding);
+            if stored.scanner.is_none() {
+                stored.scanner = Some(engine.to_owned());
+            }
+            self.insert_finding(stored);
         }
         self.save();
     }
 
     /// Persist a proof-gated event before its engine can time out or be cancelled.
-    pub fn record_streamed_finding(&mut self, evidence: &Evidence) {
+    pub fn record_streamed_finding(&mut self, evidence: &Evidence, scanner: &str) {
         let key = finding_key(evidence);
         if !self.finding_keys.insert(key.clone()) {
             return;
         }
-        self.findings.push(evidence.clone());
+        self.findings.push(CheckpointFinding {
+            evidence: evidence.clone(),
+            scanner: Some(scanner.to_owned()),
+        });
         // One appended line per finding; the full document is written only to
         // create it, so streaming is O(1) instead of a rewrite per finding.
         let sidecar = Self::findings_path(&self.scan_id);
-        let line = format!("{key}\n");
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(self.findings.last().expect("inserted finding"))
+                .unwrap_or_else(|_| key.clone())
+        );
         let appended = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -298,11 +367,14 @@ mod tests {
             method: "POST".into(),
         })
         .expect("admitted");
+        let mut f = f;
+        f.set_scanner("Generic");
         ck.record_completed("Generic", std::slice::from_ref(&f));
         ck.record_failed("Auth", "panicked");
         assert_eq!(ck.completed_tasks, vec!["Generic"]);
         assert_eq!(ck.failed_tasks, vec!["Auth: panicked"]);
-        assert_eq!(ck.findings, vec![f.evidence().clone()]);
+        assert_eq!(ck.findings[0].evidence, *f.evidence());
+        assert_eq!(ck.findings[0].scanner.as_deref(), Some("Generic"));
 
         let json = serde_json::to_string_pretty(&ck).expect("json");
         let back: Checkpoint = serde_json::from_str(&json).expect("roundtrip");
@@ -311,6 +383,20 @@ mod tests {
         // The persisted form carries evidence, not credentials.
         assert!(!json.to_lowercase().contains("cookie"));
         assert!(!json.to_lowercase().contains("authorization"));
+    }
+
+    #[test]
+    fn legacy_evidence_only_findings_load_without_scanner() {
+        let evidence = Evidence::AuthBypass {
+            endpoint: "https://t/auth".into(),
+            method: "POST".into(),
+        };
+        let mut json = serde_json::to_value(sample()).expect("json");
+        json["findings"] = serde_json::json!([evidence]);
+
+        let back: Checkpoint = serde_json::from_value(json).expect("legacy checkpoint");
+        assert_eq!(back.findings.len(), 1);
+        assert_eq!(back.findings[0].scanner, None);
     }
 
     #[test]
@@ -328,15 +414,15 @@ mod tests {
             full: riftlock_core::SecretValue("sb_secret_streamedFullValue".into()),
         };
 
-        ck.record_streamed_finding(&evidence);
-        ck.record_streamed_finding(&evidence);
+        ck.record_streamed_finding(&evidence, "Generic");
+        ck.record_streamed_finding(&evidence, "Generic");
 
         let raw = std::fs::read_to_string(Checkpoint::path(&ck.scan_id)).expect("saved checkpoint");
         assert!(!raw.contains("sb_secret_streamedFullValue"));
         let loaded = Checkpoint::load(&ck.scan_id).expect("load checkpoint");
         assert!(loaded.completed_tasks.is_empty());
         assert_eq!(loaded.findings.len(), 1);
-        match &loaded.findings[0] {
+        match &loaded.findings[0].evidence {
             Evidence::LeakedSecret { masked, full, .. } => {
                 assert_eq!(masked, "sb_secret_****");
                 assert!(full.0.is_empty());
@@ -368,7 +454,7 @@ mod tests {
         );
         let back: Checkpoint = serde_json::from_str(&json).expect("roundtrip");
         // The skipped full field is rebuilt empty on load, never from disk.
-        match &back.findings[0] {
+        match &back.findings[0].evidence {
             Evidence::LeakedSecret { full, .. } => assert!(full.0.is_empty()),
             other => panic!("unexpected evidence: {other:?}"),
         }

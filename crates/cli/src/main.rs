@@ -1076,24 +1076,32 @@ fn confirm_godmode(host: &str) -> bool {
 /// already admitted. Write-class evidence re-admits under the resumed run's
 /// lab guard; anything the resumed scope no longer supports is dropped with
 /// a warning, never fabricated into a finding.
-fn restore_findings(
-    evidence: &[Evidence],
+fn restore_checkpoint_findings(
+    findings: &[checkpoint::CheckpointFinding],
     lab_guard: Option<&riftlock_core::LabGuard>,
 ) -> Vec<Finding> {
-    evidence
+    findings
         .iter()
-        .filter_map(|e| {
-            if let Ok(f) = riftlock_core::ProofGate::admit(e.clone()) {
-                return Some(f);
+        .filter_map(|stored| {
+            let evidence = &stored.evidence;
+            let mut finding = if let Ok(finding) = riftlock_core::ProofGate::admit(evidence.clone())
+            {
+                finding
+            } else {
+                let admitted = lab_guard.and_then(|lab| {
+                    riftlock_core::ProofGate::admit_lab(evidence.clone(), lab).ok()
+                });
+                if admitted.is_none() {
+                    riftlock_core::logln!(
+                        "warning: dropped a checkpointed finding the resumed run cannot admit"
+                    );
+                }
+                admitted?
+            };
+            if let Some(scanner) = stored.scanner.as_deref() {
+                finding.set_scanner(scanner);
             }
-            let admitted =
-                lab_guard.and_then(|lab| riftlock_core::ProofGate::admit_lab(e.clone(), lab).ok());
-            if admitted.is_none() {
-                riftlock_core::logln!(
-                    "warning: dropped a checkpointed finding the resumed run cannot admit"
-                );
-            }
-            admitted
+            Some(finding)
         })
         .collect()
 }
@@ -1777,13 +1785,16 @@ async fn run_scanners(
     }
     // Preserve admitted proofs even when their engine later times out.
     if let Some(ck) = checkpoint.as_deref() {
-        findings.extend(restore_findings(&ck.findings, lab_guard.as_ref()));
+        findings.extend(restore_checkpoint_findings(
+            &ck.findings,
+            lab_guard.as_ref(),
+        ));
     }
-    let mut streamed_findings = restore_findings(&streamed, lab_guard.as_ref());
-    for finding in &mut streamed_findings {
-        finding.set_scanner("Generic");
-    }
-    findings.extend(streamed_findings);
+    let streamed_findings = streamed.clone();
+    findings.extend(restore_checkpoint_findings(
+        &streamed_findings,
+        lab_guard.as_ref(),
+    ));
     // No engine produced a result: the run is still reported (its final
     // analysis must stay visible) and stays INCOMPLETE, but never CLEAN.
     if ok_results == 0 && failures > 0 {
@@ -2049,17 +2060,21 @@ fn dedup_key(evidence: &Evidence) -> String {
 /// endpoint as it finishes: pink when it proved something, white when not.
 fn handle_generic_event(
     event: GenericEvent,
-    streamed: &mut Vec<Evidence>,
+    streamed: &mut Vec<checkpoint::CheckpointFinding>,
     expected: &mut Vec<String>,
     seen: &mut HashSet<String>,
     checkpoint: &mut Option<&mut Checkpoint>,
+    scanner: &str,
 ) {
     match event {
         GenericEvent::Finding(evidence) => {
             if let Some(checkpoint) = checkpoint.as_deref_mut() {
-                checkpoint.record_streamed_finding(&evidence);
+                checkpoint.record_streamed_finding(&evidence, scanner);
             }
-            streamed.push(evidence);
+            streamed.push(checkpoint::CheckpointFinding {
+                evidence,
+                scanner: Some(scanner.to_owned()),
+            });
         }
         GenericEvent::EndpointComplete {
             endpoint, found, ..
@@ -2088,7 +2103,7 @@ async fn drain_scans(
     lifecycle: bool,
 ) -> (
     Vec<Option<(&'static str, ScanResult)>>,
-    Vec<Evidence>,
+    Vec<checkpoint::CheckpointFinding>,
     usize,
     Vec<String>,
 ) {
@@ -2166,6 +2181,7 @@ async fn drain_scans(
                             &mut expected,
                             &mut seen,
                             &mut checkpoint,
+                            "Generic",
                         )
                     }
                     None => events_open = false,
@@ -2182,6 +2198,7 @@ async fn drain_scans(
             &mut expected,
             &mut seen,
             &mut checkpoint,
+            "Generic",
         );
     }
     // The generic engine's own plan (base URL + probeable discovered
@@ -2997,6 +3014,42 @@ async fn audit_cmd(url: &str, scope_file: Option<String>, godmode: bool) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_restore_preserves_scanner_provenance() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let scan_id = format!("scan-provenance-{}-{nonce}", std::process::id());
+        let mut checkpoint = Checkpoint::new(
+            &scan_id,
+            "https://t",
+            vec!["https://t".into()],
+            checkpoint::CheckpointConfig {
+                provider: "auto".into(),
+                passive_only: false,
+                depth: "Read".into(),
+                unsafe_bypass: false,
+                scope_file: None,
+                wordlist: None,
+                godmode: false,
+            },
+        );
+        let mut finding = riftlock_core::ProofGate::admit(Evidence::AuthBypass {
+            endpoint: "https://t/auth".into(),
+            method: "POST".into(),
+        })
+        .expect("proof");
+        finding.set_scanner("KnownScanner");
+        checkpoint.record_completed("KnownScanner", std::slice::from_ref(&finding));
+
+        let restored = Checkpoint::load(&scan_id).expect("load checkpoint");
+        let findings = restore_checkpoint_findings(&restored.findings, None);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].scanner(), Some("KnownScanner"));
+        restored.remove();
+    }
 
     #[test]
     fn report_filename_contains_host_mode_and_utc_timestamp() {
@@ -4181,10 +4234,13 @@ mod tests {
             drain_scans(set, 1, Some(&mut checkpoint), events, false).await;
 
         assert!(matches!(&slots[0], Some((_, Err(ScanError::Io(_))))));
-        assert_eq!(streamed, vec![evidence.clone()]);
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].evidence, evidence);
         assert_eq!(planned, 2);
         assert_eq!(unreached, vec!["https://example.test/api/users"]);
-        assert_eq!(checkpoint.findings, vec![evidence]);
+        assert_eq!(checkpoint.findings.len(), 1);
+        assert_eq!(checkpoint.findings[0].evidence, evidence);
+        assert_eq!(checkpoint.findings[0].scanner.as_deref(), Some("Generic"));
         checkpoint.remove();
     }
 
@@ -4233,7 +4289,10 @@ mod tests {
             findings.extend(slot.1.expect("scan"));
         }
         assert_eq!(findings.len(), 55);
-        findings.extend(restore_findings(&streamed, None));
+        findings.extend(restore_checkpoint_findings(
+            &streamed.iter().cloned().collect::<Vec<_>>(),
+            None,
+        ));
         findings.push(
             riftlock_core::ProofGate::admit(Evidence::LeakedSecret {
                 key_type: riftlock_core::KeyType::SupabaseServiceRoleLegacy,
@@ -4250,7 +4309,7 @@ mod tests {
         assert_eq!(ranks[0], 0);
         assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
         // The streamed path also stands on its own when the engine is cancelled.
-        assert_eq!(restore_findings(&streamed, None).len(), 49);
+        assert_eq!(restore_checkpoint_findings(&streamed, None,).len(), 49);
     }
 
     #[test]
