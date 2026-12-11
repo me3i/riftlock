@@ -88,92 +88,13 @@ enum Format {
     Pdf,
 }
 
-const CLI_LONG_HELP: &str = r#"DETAILED OPTION REFERENCE
-
-GLOBAL
-  -h, --help                 Show help. Add a command to see its options.
-  -V, --version              Print the installed version.
-
-SCAN  riftlock scan [OPTIONS] [URL]
-  URL                        Target URL; may be omitted when configured in
-                             riftlock.toml.
-  --provider <NAME>          Scanner selection. `auto` (default) runs all
-                             scanners matching the target. Choices: supabase,
-                             firebase, appwrite, nextjs, clerk, cache, path,
-                             graphql, ssrf, race, signedurl, prototype,
-                             smuggling, websocket, oauth, sse, clientside,
-                             supplychain, llm, grpc, generic, spa, openapi,
-                             auth, misconfig, infra.
-  --depth <normal|read>      `normal`: passive discovery; GETs may occur
-                             (5 requests/second). `read` (default): safe active
-                             checks; state-changing methods are blocked
-                             (20 requests/second).
-  --godmode                  Enable high-impact/destructive probes, all
-                             providers, larger wordlists, and 50 requests/sec.
-                             Requires authorized scope-file settings or an
-                             interactive TTY confirmation; otherwise refused.
-  --scope <ORIGINS>          Comma-separated allowed hosts/origins. A non-empty
-                             list replaces the default target origin; include
-                             the target if it should remain in scope.
-  --scope-file <PATH>        YAML authorization file. Destructive probes need
-                             a matching target host, `max_depth: write`, and
-                             `allow_destructive: true`.
-  --bearer <TOKEN>           Send as the Authorization Bearer credential on
-                             scoped requests. Treat as sensitive.
-  --cookie <VALUE>           Send as the Cookie header on scoped requests.
-                             Treat as sensitive.
-  --format <FORMAT>          Primary report: human (default), json (one array),
-                             ndjson (one object per line), sarif, html,
-                             markdown (`md` alias), or pdf.
-  --output <PATH>            Save the primary report to this path. Human output
-                             writes SARIF; PDF requires this option. Completed
-                             scans also save HTML unless HTML is primary.
-  --show-secrets             Show full credential values in interactive human
-                             terminal output only; ignored for files and logs.
-  --quiet                    Hide scanner progress and the final human summary;
-                             scanning and report generation continue.
-  --config <PATH>            Load TOML scan defaults. Defaults to
-                             ./riftlock.toml when present; CLI values override.
-  --wordlist <PATH>          Parameter names for endpoint fuzzing, one per line;
-                             `#` starts a comment. Defaults to the built-in
-                             list (godmode has a larger built-in list).
-  --discovery-budget <SEC>   Discovery/crawl time limit (default: 300 seconds).
-                             Does not change request timeouts, scope, rate
-                             limits, or scanner-engine budgets.
-  --resume <SCAN_ID>         Continue an interrupted scan from its checkpoint.
-                             Target and scan settings are restored; format and
-                             output options still apply. Completed engines are
-                             not rerun. Checkpoints may contain sensitive data.
-
-AUDIT  riftlock audit [OPTIONS] URL
-  URL                        Required target URL; runs all applicable scanners
-                             and writes ./riftlock-report.sarif.
-  --scope-file <PATH>        YAML authorization file. Write-depth probes are
-                             enabled only for a matching target with
-                             `max_depth: write` and `allow_destructive: true`.
-  --godmode                  Request high-impact/destructive probes. Requires
-                             authorization in the scope file or interactive
-                             TTY confirmation; otherwise refused.
-
-FINGERPRINT  riftlock fingerprint URL
-  URL                        Required page URL. Passively checks the page and
-                             its bundles for exposed Supabase key material.
-
-CONFIGURATION
-  Optional riftlock.toml keys: target, depth (0 = normal; nonzero = read),
-  format, wordlist, discovery_budget. Resumed scans use checkpoint settings.
-
-SAFETY AND SCOPE
-  Without --scope, only the target origin is allowed. A non-empty --scope
-  replaces that default. Requests and redirects remain host-scoped. Explicitly
-  naming a private/LAN host does not itself authorize testing it.
-
-REPORTS AND EXIT STATUS
-  Completed scans save timestamped HTML unless HTML is the primary format.
-  Exit codes: 0 clean; 1 findings; 2 error or incomplete coverage;
-  3 scope/authorization refusal. Treat incomplete coverage as non-clean.
-
-Only scan systems you own or are explicitly authorized to test."#;
+const CLI_LONG_HELP: &str = r#"DEPTH       normal: passive; read: safe active (default); godmode: destructive, authorization required
+PROVIDERS   auto, supabase, firebase, appwrite, nextjs, clerk, cache, path, graphql, ssrf, race,
+            signedurl, prototype, smuggling, websocket, oauth, sse, clientside, supplychain,
+            llm, grpc, generic, spa, openapi, auth, misconfig, infra, source (automatic)
+FORMATS     human, json, ndjson, sarif, html, markdown (md), pdf
+EXIT CODES  0 clean; 1 findings; 2 error/incomplete; 3 scope/authorization refusal
+SCOPE       Target origin by default; --scope replaces it."#;
 
 /// Riftlock: BaaS misconfiguration prover.
 #[derive(Debug, Parser)]
@@ -181,8 +102,8 @@ Only scan systems you own or are explicitly authorized to test."#;
     name = "riftlock",
     version,
     about = "Evidence-first security assessment for web applications and BaaS.",
-    long_about = "RIFTLOCK checks web applications and backend-as-a-service deployments using evidence-based scanners. Start with `scan --depth normal` for passive reconnaissance or use the default `read` depth for safe active checks. Requests are restricted to the explicitly scoped target host(s).",
-    after_help = "EXIT STATUS:\n  0  Scan completed cleanly (no findings)\n  1  One or more findings\n  2  Scan error or incomplete coverage\n  3  Scope/authorization refusal\n\nQUICK START:\n  riftlock scan https://your-authorized-target.example\n  riftlock scan https://your-authorized-target.example --provider supabase --format sarif --output report.sarif\n  riftlock fingerprint https://your-authorized-target.example\n\nUse `riftlock <COMMAND> --help` for command options. Only scan systems you own or are explicitly authorized to test.",
+    long_about = "Evidence-first security checks for web apps and BaaS. Start with `scan --depth normal`; requests stay within scope.",
+    after_help = "Use `riftlock <COMMAND> --help` for options. Scan only systems you own or are authorized to test.",
     after_long_help = CLI_LONG_HELP
 )]
 struct Cli {
@@ -190,10 +111,101 @@ struct Cli {
     command: Command,
 }
 
-/// Render Clap help with a small brand mark and red option-prefix dashes.
-/// Only the leading dashes on option declaration lines receive color.
+/// Print compact plain help after the existing scan-start banner.
+fn print_no_args_help() {
+    use std::io::Write;
+
+    brand::print_logo();
+    brand::print_auth_banner();
+    brand::boot("", "");
+
+    let mut command = <Cli as clap::CommandFactory>::command()
+        .color(ColorChoice::Never)
+        .styles(Styles::plain());
+    let mut rendered = Vec::new();
+    let _ = command.write_help(&mut rendered);
+    if let Some(scan) = command.find_subcommand("scan") {
+        let flags: Vec<_> = scan
+            .get_arguments()
+            .filter_map(|arg| arg.get_long().map(|name| (name, arg.get_help())))
+            .collect();
+        let width = flags.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+        let _ = writeln!(&mut rendered, "\nSCAN OPTIONS");
+        for (name, help) in flags {
+            let description = help.map_or_else(String::new, |text| text.to_string());
+            let _ = writeln!(&mut rendered, "  --{name:<width$}  {description}");
+        }
+    }
+    let _ = writeln!(&mut rendered, "\n{}", CLI_LONG_HELP);
+    let help = colorize_help(&String::from_utf8_lossy(&rendered));
+    let _ = std::io::stdout().lock().write_all(help.as_bytes());
+}
+
+/// Color rendered help: headings bold white, option flags red, descriptions white.
+/// Honours `NO_COLOR` and non-terminal stdout by returning the text unchanged.
+fn colorize_help(help: &str) -> String {
+    use std::io::IsTerminal;
+
+    if !(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()) {
+        return help.to_owned();
+    }
+    let mut formatted = String::with_capacity(help.len() + 256);
+    for line in help.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start().len();
+        let body = &line[indent..];
+        let field_end = body
+            .as_bytes()
+            .windows(2)
+            .position(|spaces| spaces == b"  ")
+            .unwrap_or(body.trim_end_matches('\n').len());
+        let (fields, description) = body.split_at(field_end);
+        formatted.push_str(&line[..indent]);
+        if fields.trim_start().starts_with('-') {
+            let mut previous = None;
+            let mut in_red = false;
+            for (index, character) in fields.char_indices() {
+                let flag_start =
+                    character == '-' && (index == 0 || matches!(previous, Some(' ' | ',')));
+                if flag_start {
+                    let next = fields[index + 1..].chars().next();
+                    if next.is_some_and(|next| next == '-' || next.is_ascii_alphanumeric()) {
+                        formatted.push_str("\x1b[1;38;5;196m");
+                        in_red = true;
+                    }
+                }
+                if in_red && character != '-' {
+                    formatted.push_str("\x1b[0m");
+                    in_red = false;
+                }
+                formatted.push(character);
+                if in_red
+                    && fields[index + character.len_utf8()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|next| next != '-')
+                {
+                    formatted.push_str("\x1b[0m");
+                    in_red = false;
+                }
+                previous = Some(character);
+            }
+            if in_red {
+                formatted.push_str("\x1b[0m");
+            }
+        } else if !fields.is_empty() {
+            formatted.push_str(&theme::brand(fields));
+        }
+        if description.trim().is_empty() {
+            formatted.push_str(description);
+        } else {
+            formatted.push_str(&theme::body(description));
+        }
+    }
+    formatted
+}
+
 fn print_cli_help_if_requested() -> bool {
-    use std::io::{self, IsTerminal, Write};
+    use std::io::{self, Write};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let help_index = args.iter().position(|arg| arg == "-h" || arg == "--help");
@@ -234,56 +246,7 @@ fn print_cli_help_if_requested() -> bool {
         return false;
     }
 
-    let help = String::from_utf8_lossy(&rendered).into_owned();
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let mut formatted = String::with_capacity(help.len() + 128);
-    for line in help.split_inclusive('\n') {
-        if !color {
-            formatted.push_str(line);
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        let body = &line[indent..];
-        let field_end = body
-            .as_bytes()
-            .windows(2)
-            .position(|spaces| spaces == b"  ")
-            .unwrap_or(body.trim_end_matches('\n').len());
-        let (fields, description) = body.split_at(field_end);
-        formatted.push_str(&line[..indent]);
-        let mut previous = None;
-        let mut in_red = false;
-        for (index, character) in fields.char_indices() {
-            let flag_start =
-                character == '-' && (index == 0 || matches!(previous, Some(' ' | ',')));
-            if flag_start {
-                let next = fields[index + 1..].chars().next();
-                if next.is_some_and(|next| next == '-' || next.is_ascii_alphanumeric()) {
-                    formatted.push_str("\x1b[1;38;5;196m");
-                    in_red = true;
-                }
-            }
-            if in_red && character != '-' {
-                formatted.push_str("\x1b[0m");
-                in_red = false;
-            }
-            formatted.push(character);
-            if in_red
-                && fields[index + character.len_utf8()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|next| next != '-')
-            {
-                formatted.push_str("\x1b[0m");
-                in_red = false;
-            }
-            previous = Some(character);
-        }
-        if in_red {
-            formatted.push_str("\x1b[0m");
-        }
-        formatted.push_str(description);
-    }
+    let formatted = colorize_help(&String::from_utf8_lossy(&rendered));
     let logo = brand::help_wordmark();
     let mut stdout = io::stdout().lock();
     let _ = stdout.write_all(logo.as_bytes());
@@ -536,6 +499,10 @@ fn client(
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if std::env::args_os().len() == 1 {
+        print_no_args_help();
+        return std::process::ExitCode::SUCCESS;
+    }
     if print_cli_help_if_requested() {
         return std::process::ExitCode::SUCCESS;
     }

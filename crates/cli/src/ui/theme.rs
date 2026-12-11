@@ -106,6 +106,11 @@ pub fn brand(text: &str) -> String {
     paint(text, |text| text.white().bold().to_string())
 }
 
+/// Body text: plain white.
+pub fn body(text: &str) -> String {
+    paint(text, |text| text.white().to_string())
+}
+
 /// Secondary metadata: muted gray.
 pub fn muted(text: &str) -> String {
     paint(text, |text| text.dimmed().to_string())
