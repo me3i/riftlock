@@ -7,8 +7,8 @@
 //! scanner probes plain-HTTP targets only; HTTPS targets are not probed.
 
 use riftlock_core::{
-    Evidence, Finding, ProofGate, ScanError, Scanner, ScopeGuard, ScopedClient as Client,
-    SessionMatrix,
+    CheckState, Coverage, EndpointOutcome, Evidence, Finding, ProofGate, ScanError, Scanner,
+    ScopeGuard, ScopedClient as Client, SessionMatrix, SkipReason,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,6 +33,8 @@ pub struct PathScanner {
     pub sessions: SessionMatrix,
     /// Admin/protected paths discovered by AST (absolute, e.g. `/admin`).
     pub paths: Vec<String>,
+    /// Shared coverage ledger.
+    pub coverage: Coverage,
 }
 
 /// Extract the HTTP status code from a raw response head.
@@ -113,6 +115,8 @@ impl Scanner for PathScanner {
         let mut findings = Vec::new();
         if url.scheme() != "http" {
             // Raw sockets cannot speak TLS; nothing provable here.
+            self.coverage
+                .endpoint_skipped_at(url.as_str(), SkipReason::NonHttp);
             return Ok(findings);
         }
         let user_a = self.sessions.user_a.as_deref();
@@ -121,25 +125,50 @@ impl Scanner for PathScanner {
         for path in paths {
             let baseline_probe = url.join(path).map_err(|_| ScanError::InvalidUrl)?;
             if guard.check(&baseline_probe).is_err() {
+                self.coverage
+                    .out_of_scope_endpoint_at(baseline_probe.as_str());
                 continue;
             }
+            let check = self.coverage.begin_check();
             // Baseline: the protected path must actually be protected (401/403)
             // for a bypass to be provable. A 200 baseline leaves nothing to bypass.
             let baseline = PathScanner::raw_get(url, _client, path, user_a).await;
-            if !matches!(baseline, Some(401 | 403)) {
+            let Some(baseline_status) = baseline else {
+                self.coverage
+                    .endpoint_at(baseline_probe.as_str(), EndpointOutcome::Failed);
+                let _ = check.finish(CheckState::Inconclusive);
+                continue;
+            };
+            if !matches!(baseline_status, 401 | 403) {
+                let _ = check.finish(CheckState::Completed);
                 continue;
             }
+            let mut failed_variant = false;
             for &variant in BYPASS_VARIANTS {
                 let variant_probe = url.join(variant).map_err(|_| ScanError::InvalidUrl)?;
                 if guard.check(&variant_probe).is_err() {
+                    self.coverage
+                        .out_of_scope_endpoint_at(variant_probe.as_str());
                     continue;
                 }
-                if PathScanner::raw_get(url, _client, variant, user_a).await == Some(200) {
-                    findings.push(ProofGate::admit(Evidence::PathNormalizationBypass {
-                        path: variant.to_owned(),
-                    })?);
+                match PathScanner::raw_get(url, _client, variant, user_a).await {
+                    Some(200) => {
+                        findings.push(ProofGate::admit(Evidence::PathNormalizationBypass {
+                            path: variant.to_owned(),
+                        })?);
+                    }
+                    Some(_) => {}
+                    None => {
+                        failed_variant = true;
+                    }
                 }
             }
+            let state = if failed_variant && findings.is_empty() {
+                CheckState::Inconclusive
+            } else {
+                CheckState::Completed
+            };
+            let _ = check.finish(state);
         }
         Ok(findings)
     }
@@ -187,7 +216,11 @@ mod tests {
         let findings = Scanner::scan(&scanner, &base, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        assert!(!findings.is_empty());
         assert_eq!(findings.len(), 1);
+        let coverage = scanner.coverage.snapshot(0);
+        assert!(coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.vulnerability_checks_completed >= 1);
         assert!(matches!(
             findings[0].evidence(),
             Evidence::PathNormalizationBypass { path }

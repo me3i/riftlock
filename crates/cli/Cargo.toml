@@ -38,6 +38,7 @@ riftlock-scanner-ssrf.workspace = true
 riftlock-scanner-race.workspace = true
 riftlock-scanner-signedurl.workspace = true
 riftlock-scanner-prototype.workspace = true
+riftlock-scanner-mass-assignment.workspace = true
 riftlock-discovery.workspace = true
 riftlock-engine.workspace = true
 riftlock-report.workspace = true

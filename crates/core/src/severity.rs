@@ -55,6 +55,7 @@ pub fn severity_of(evidence: &Evidence) -> Severity {
         | Evidence::HttpSmuggling { .. }
         | Evidence::GrpcExposed { .. }
         | Evidence::MassAssignment { .. }
+        | Evidence::MassAssignmentProof { .. }
         | Evidence::SensitiveDataExposure { .. }
         | Evidence::CloudExposure { .. } => Severity::Critical,
 
@@ -153,6 +154,7 @@ pub fn severity_of(evidence: &Evidence) -> Severity {
         Evidence::CsrfMissingToken { .. }
         | Evidence::SensitivePathDisclosed { .. }
         | Evidence::SpaEndpoint { .. }
+        | Evidence::DiscoveredJsonWrite { .. }
         | Evidence::ParameterDiscovery { .. }
         | Evidence::TechFingerprint { .. }
         | Evidence::DnsMisconfiguration { .. } => Severity::Info,
@@ -166,7 +168,10 @@ pub fn severity_of(evidence: &Evidence) -> Severity {
 #[must_use]
 pub fn severity_for(evidence: &Evidence, confidence: Confidence) -> Severity {
     if confidence == Confidence::Potential
-        && matches!(evidence, Evidence::SensitiveDataExposure { .. })
+        && matches!(
+            evidence,
+            Evidence::SensitiveDataExposure { .. } | Evidence::MassAssignmentProof { .. }
+        )
     {
         Severity::High
     } else {
@@ -529,6 +534,24 @@ mod tests {
                 Severity::Critical,
             ),
             (
+                Evidence::DiscoveredJsonWrite {
+                    url: "https://x/api/profile".into(),
+                    method: "PATCH".into(),
+                    content_type: "application/json".into(),
+                },
+                Severity::Info,
+            ),
+            (
+                Evidence::MassAssignmentProof {
+                    url: "https://x/api/profile".into(),
+                    param: "isAdmin".into(),
+                    payload: "true".into(),
+                    baseline_value: "false".into(),
+                    observed_value: "true".into(),
+                },
+                Severity::Critical,
+            ),
+            (
                 Evidence::JwtVulnerability {
                     endpoint: "https://x/api".into(),
                     issue: "alg_none".into(),
@@ -604,7 +627,7 @@ mod tests {
     #[test]
     fn every_variant_has_an_explicit_severity() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 57, "table must cover every variant");
+        assert_eq!(variants.len(), 59, "table must cover every variant");
         for (evidence, expected) in &variants {
             assert_eq!(severity_of(evidence), *expected, "{evidence:?}");
         }
@@ -706,6 +729,24 @@ mod tests {
                 Severity::Critical,
             ),
             (
+                Evidence::DiscoveredJsonWrite {
+                    url: "https://x/api/profile".into(),
+                    method: "PATCH".into(),
+                    content_type: "application/json".into(),
+                },
+                Severity::Info,
+            ),
+            (
+                Evidence::MassAssignmentProof {
+                    url: "https://x/api/profile".into(),
+                    param: "isAdmin".into(),
+                    payload: "true".into(),
+                    baseline_value: "false".into(),
+                    observed_value: "true".into(),
+                },
+                Severity::Critical,
+            ),
+            (
                 Evidence::GrpcExposed {
                     endpoint: "https://x/grpc".into(),
                     service: "reflection".into(),
@@ -759,5 +800,42 @@ mod tests {
         for (evidence, expected) in cases {
             assert_eq!(severity_of(&evidence), expected, "{evidence:?}");
         }
+    }
+
+    #[test]
+    fn mass_assignment_proof_confirmed_strictly_outranks_potential() {
+        let strength = |severity| match severity {
+            Severity::Info => 0,
+            Severity::Low => 1,
+            Severity::Medium => 2,
+            Severity::High => 3,
+            Severity::Critical => 4,
+        };
+        let proof = Evidence::MassAssignmentProof {
+            url: "https://x/api/profile".into(),
+            param: "isAdmin".into(),
+            payload: "true".into(),
+            baseline_value: "false".into(),
+            observed_value: "true".into(),
+        };
+        let write_proof = Evidence::WriteProof {
+            table: "users".into(),
+            marker_id: "m1".into(),
+            cleaned_up: true,
+        };
+        let confirmed = severity_for(&proof, Confidence::Confirmed);
+        let potential = severity_for(&proof, Confidence::Potential);
+        let confirmed_write = severity_for(&write_proof, Confidence::Confirmed);
+
+        assert_eq!(confirmed, Severity::Critical);
+        assert_eq!(potential, Severity::High);
+        assert!(
+            strength(confirmed) > strength(potential),
+            "Confirmed ({confirmed:?}) must strictly outrank Potential ({potential:?})"
+        );
+        assert!(
+            strength(potential) < strength(confirmed_write),
+            "Potential MassAssignmentProof ({potential:?}) must be strictly below Confirmed WriteProof ({confirmed_write:?})"
+        );
     }
 }

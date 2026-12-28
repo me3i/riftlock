@@ -93,9 +93,10 @@ impl LabGuard {
         }
     }
 
-    /// Lab guard authorized directly by the operator — used only when the
-    /// operator typed the interactive confirmation. Skips the scope-file
-    /// check by design; no CLI flag reaches this constructor.
+    /// Lab guard authorized directly by the operator — must only be called
+    /// after interactive confirmation; scanners receive `LabGuard` from the
+    /// CLI. Skips the scope-file check by design; no CLI flag reaches this
+    /// constructor.
     #[must_use]
     pub fn new_unsafe() -> Self {
         Self { _private: () }
@@ -132,7 +133,9 @@ impl ProofGate {
             | Evidence::IdorProof { .. }
             | Evidence::BusinessLogicBypass { .. }
             | Evidence::PrivilegeEscalation { .. }
-            | Evidence::MassAssignment { .. } => Err(ProofError::NoLab),
+            | Evidence::MassAssignment { .. }
+            | Evidence::DiscoveredJsonWrite { .. }
+            | Evidence::MassAssignmentProof { .. } => Err(ProofError::NoLab),
             // Empty or otherwise invalid chain.
             Evidence::Chain { .. } => Err(ProofError::Heuristic),
             _ => Ok(Finding {
@@ -157,7 +160,9 @@ impl ProofGate {
             | Evidence::IdorProof { .. }
             | Evidence::BusinessLogicBypass { .. }
             | Evidence::PrivilegeEscalation { .. }
-            | Evidence::MassAssignment { .. } => Ok(Finding {
+            | Evidence::MassAssignment { .. }
+            | Evidence::DiscoveredJsonWrite { .. }
+            | Evidence::MassAssignmentProof { .. } => Ok(Finding {
                 evidence,
                 confidence: Confidence::Confirmed,
                 scanner: None,
@@ -430,5 +435,35 @@ mod tests {
             cleaned_up: true,
         };
         assert!(ProofGate::admit_with_verifier(e, &Yes, "status=200").is_err());
+    }
+
+    #[test]
+    fn mass_assignment_write_class_variants_require_lab_guard() {
+        let discovered = Evidence::DiscoveredJsonWrite {
+            url: "https://x/api/profile".into(),
+            method: "PATCH".into(),
+            content_type: "application/json".into(),
+        };
+        let proof = Evidence::MassAssignmentProof {
+            url: "https://x/api/profile".into(),
+            param: "isAdmin".into(),
+            payload: "true".into(),
+            baseline_value: "false".into(),
+            observed_value: "true".into(),
+        };
+        assert!(matches!(
+            ProofGate::admit(discovered.clone()),
+            Err(ProofError::NoLab)
+        ));
+        assert!(matches!(
+            ProofGate::admit(proof.clone()),
+            Err(ProofError::NoLab)
+        ));
+
+        let lab = LabGuard::new_unsafe();
+        let f1 = ProofGate::admit_lab(discovered, &lab).expect("admitted with lab");
+        let f2 = ProofGate::admit_lab(proof, &lab).expect("admitted with lab");
+        assert_eq!(f1.confidence(), Confidence::Confirmed);
+        assert_eq!(f2.confidence(), Confidence::Confirmed);
     }
 }

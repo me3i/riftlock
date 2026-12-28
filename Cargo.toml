@@ -19,6 +19,7 @@ members = [
     "crates/scanners/race",
     "crates/scanners/signedurl",
     "crates/scanners/prototype",
+    "crates/scanners/mass_assignment",
     "crates/scanners/smuggling",
     "crates/scanners/websocket",
     "crates/scanners/oauth",
@@ -60,6 +61,7 @@ riftlock-scanner-ssrf = { path = "crates/scanners/ssrf" }
 riftlock-scanner-race = { path = "crates/scanners/race" }
 riftlock-scanner-signedurl = { path = "crates/scanners/signedurl" }
 riftlock-scanner-prototype = { path = "crates/scanners/prototype" }
+riftlock-scanner-mass-assignment = { path = "crates/scanners/mass_assignment" }
 riftlock-scanner-smuggling = { path = "crates/scanners/smuggling" }
 riftlock-scanner-websocket = { path = "crates/scanners/websocket" }
 riftlock-scanner-oauth = { path = "crates/scanners/oauth" }

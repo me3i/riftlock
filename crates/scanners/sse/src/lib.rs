@@ -4,8 +4,8 @@
 use futures_util::StreamExt;
 use riftlock_core::ScopedClient as Client;
 use riftlock_core::{
-    paths_for_method, DiscoveredEndpoint, Evidence, Finding, ProofGate, ScanError, Scanner,
-    ScopeGuard, SessionMatrix,
+    paths_for_method, CheckState, Coverage, DiscoveredEndpoint, Evidence, Finding, ProofGate,
+    ScanError, Scanner, ScopeGuard, SessionMatrix,
 };
 use std::time::Duration;
 use url::Url;
@@ -24,6 +24,8 @@ pub struct SseScanner {
     pub endpoint_methods: Vec<DiscoveredEndpoint>,
     /// Overall read deadline for one stream. Tests shorten it.
     pub read_timeout: Duration,
+    /// Shared coverage ledger.
+    pub coverage: Coverage,
 }
 
 impl Default for SseScanner {
@@ -33,6 +35,7 @@ impl Default for SseScanner {
             endpoints: Vec::new(),
             endpoint_methods: Vec::new(),
             read_timeout: Duration::from_secs(3),
+            coverage: Coverage::default(),
         }
     }
 }
@@ -121,19 +124,42 @@ impl Scanner for SseScanner {
                 continue;
             }
             if let Ok(probe) = url.join(endpoint) {
-                if guard.check(&probe).is_ok() && !candidates.contains(&probe) {
-                    candidates.push(probe);
+                if guard.check(&probe).is_ok() {
+                    if !candidates.contains(&probe) {
+                        candidates.push(probe);
+                    }
+                } else {
+                    self.coverage.out_of_scope_endpoint_at(probe.as_str());
                 }
             }
         }
         let mut findings = Vec::new();
         for probe in candidates {
-            let text = read_stream(client, &probe, self.read_timeout).await?;
+            let check = self.coverage.begin_check();
+            let text = match read_stream(client, &probe, self.read_timeout).await {
+                Ok(text) => text,
+                Err(error) => {
+                    let state = if error.is_timeout() {
+                        CheckState::TimedOut
+                    } else {
+                        CheckState::Failed
+                    };
+                    let _ = check.finish(state);
+                    return Err(error);
+                }
+            };
             if has_sse_data(&text) {
-                findings.push(ProofGate::admit(Evidence::SseDesync {
+                match ProofGate::admit(Evidence::SseDesync {
                     endpoint: probe.to_string(),
-                })?);
+                }) {
+                    Ok(finding) => findings.push(finding),
+                    Err(error) => {
+                        let _ = check.finish(CheckState::Failed);
+                        return Err(error.into());
+                    }
+                }
             }
+            let _ = check.finish(CheckState::Completed);
         }
         Ok(findings)
     }
@@ -282,6 +308,10 @@ mod tests {
         let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        assert!(!findings.is_empty());
+        let coverage = scanner.coverage.snapshot(0);
+        assert!(coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.vulnerability_checks_completed >= 1);
         assert!(matches!(
             findings.as_slice(),
             [f] if matches!(f.evidence(),

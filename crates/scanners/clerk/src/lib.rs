@@ -4,8 +4,8 @@
 use regex::Regex;
 use riftlock_core::ScopedClient as Client;
 use riftlock_core::{
-    Coverage, EndpointOutcome, Evidence, Finding, ProofGate, ScanError, Scanner, ScopeGuard,
-    SourceKind,
+    CheckState, Coverage, EndpointOutcome, Evidence, Finding, ProofGate, ScanError, Scanner,
+    ScopeGuard, SourceKind,
 };
 use riftlock_fingerprint::bundle_urls;
 use url::Url;
@@ -38,15 +38,23 @@ fn discloses_unsafe_metadata(source: &str) -> bool {
         && (source.contains("isAdmin") || source.contains("role") || source.contains("plan"))
 }
 
+/// Outcome of fetching the root page and its bundles for Clerk inspection.
+enum FetchOutcome {
+    Sources(Vec<(Url, String)>),
+    /// Root probe failed at the transport layer; carries the check terminal state.
+    Unreachable(CheckState),
+}
+
 impl ClerkScanner {
     /// Fetch the page's bundles (capped, scope-checked). Returns the pairs
-    /// (bundle URL, source text).
+    /// (bundle URL, source text), or the terminal [`CheckState`] when the
+    /// root page could not be reached.
     async fn fetch_sources(
         &self,
         url: &Url,
         client: &Client,
         guard: &ScopeGuard,
-    ) -> Result<Vec<(Url, String)>, ScanError> {
+    ) -> Result<FetchOutcome, ScanError> {
         guard.check(url)?;
         let html = match client.get(url.clone()).send().await {
             Ok(r) => match riftlock_core::body::text_limited_result(r).await {
@@ -60,15 +68,16 @@ impl ClerkScanner {
             },
             // The root is one optional probe URL. An unreachable page is a
             // checked negative for Clerk detection, not an engine failure:
-            // record the endpoint and scan nothing.
+            // record the endpoint and report the terminal CheckState so scan()
+            // does not finish the PendingCheck as Completed.
             Err(error) => {
-                let outcome = if error.is_timeout() {
-                    EndpointOutcome::TimedOut
+                let (outcome, state) = if error.is_timeout() {
+                    (EndpointOutcome::TimedOut, CheckState::TimedOut)
                 } else {
-                    EndpointOutcome::Failed
+                    (EndpointOutcome::Failed, CheckState::Failed)
                 };
                 self.coverage.endpoint_at(url.as_str(), outcome);
-                return Ok(Vec::new());
+                return Ok(FetchOutcome::Unreachable(state));
             }
         };
         let mut sources = vec![(url.clone(), html.clone())];
@@ -90,7 +99,7 @@ impl ClerkScanner {
                 sources.push((bundle, text));
             }
         }
-        Ok(sources)
+        Ok(FetchOutcome::Sources(sources))
     }
 }
 
@@ -115,22 +124,46 @@ impl Scanner for ClerkScanner {
             return Ok(Vec::new());
         }
         guard.check_active(url)?;
-        let sources = self.fetch_sources(url, client, guard).await?;
+        let check = self.coverage.begin_check();
+        let sources = match self.fetch_sources(url, client, guard).await {
+            Ok(FetchOutcome::Sources(sources)) => sources,
+            Ok(FetchOutcome::Unreachable(state)) => {
+                let _ = check.finish(state);
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                let state = if error.is_timeout() {
+                    CheckState::TimedOut
+                } else {
+                    CheckState::Failed
+                };
+                let _ = check.finish(state);
+                return Err(error);
+            }
+        };
         let uses_clerk = sources
             .iter()
             .any(|(_, src)| !find_publishable_keys(src).is_empty());
         if !uses_clerk {
+            let _ = check.finish(CheckState::Completed);
             return Ok(Vec::new());
         }
         let mut findings = Vec::new();
         for (bundle_url, src) in sources {
             if discloses_unsafe_metadata(&src) {
-                findings.push(ProofGate::admit(Evidence::SourceDisclosure {
+                match ProofGate::admit(Evidence::SourceDisclosure {
                     url: bundle_url.to_string(),
                     kind: SourceKind::ClerkUnsafeMetadata,
-                })?);
+                }) {
+                    Ok(finding) => findings.push(finding),
+                    Err(error) => {
+                        let _ = check.finish(CheckState::Failed);
+                        return Err(error.into());
+                    }
+                }
             }
         }
+        let _ = check.finish(CheckState::Completed);
         Ok(findings)
     }
 }
@@ -183,16 +216,15 @@ mod tests {
 
         let base = Url::parse(server.uri().as_str()).expect("url");
         let guard = ScopeGuard::new_lab(&[server.uri().as_str()]).expect("guard");
-        let findings = Scanner::scan(
-            &ClerkScanner::default(),
-            &base,
-            &Client::new_lab(),
-            &guard,
-            false,
-        )
-        .await
-        .expect("scan");
+        let scanner = ClerkScanner::default();
+        let findings = Scanner::scan(&scanner, &base, &Client::new_lab(), &guard, false)
+            .await
+            .expect("scan");
+        assert!(!findings.is_empty());
         assert_eq!(findings.len(), 1);
+        let coverage = scanner.coverage.snapshot(0);
+        assert!(coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.vulnerability_checks_completed >= 1);
         let Evidence::SourceDisclosure { url, kind } = findings[0].evidence() else {
             panic!("expected SourceDisclosure");
         };
@@ -245,7 +277,11 @@ mod tests {
             .await
             .expect("an unreachable optional probe is not an engine failure");
         assert!(findings.is_empty());
-        assert_eq!(scanner.coverage.snapshot(0).endpoints_failed, 1);
+        let coverage = scanner.coverage.snapshot(0);
+        assert_eq!(coverage.endpoints_failed, 1);
+        assert_eq!(coverage.vulnerability_checks_attempted, 1);
+        assert_eq!(coverage.vulnerability_checks_completed, 0);
+        assert_eq!(coverage.checks_failed, 1);
     }
 
     #[tokio::test]
@@ -276,6 +312,9 @@ mod tests {
             .await
             .expect("scan");
         assert!(findings.is_empty());
-        assert_eq!(scanner.coverage.snapshot(0).endpoints_failed, 1);
+        let coverage = scanner.coverage.snapshot(0);
+        assert_eq!(coverage.endpoints_failed, 1);
+        assert_eq!(coverage.vulnerability_checks_attempted, 1);
+        assert_eq!(coverage.vulnerability_checks_completed, 1);
     }
 }

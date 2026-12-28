@@ -4,7 +4,9 @@
 //! A 403 on `/.json` says nothing about `/<key>.json`, so both are probed.
 
 use riftlock_core::ScopedClient as Client;
-use riftlock_core::{Evidence, Finding, ProofGate, ScanError, Scanner, ScopeGuard};
+use riftlock_core::{
+    CheckState, Coverage, Evidence, Finding, ProofGate, ScanError, Scanner, ScopeGuard, SkipReason,
+};
 use url::Url;
 
 /// Firebase RTDB / Firestore misconfiguration scanner.
@@ -13,6 +15,8 @@ pub struct FirebaseScanner {
     /// Run even when `matches()` rejects the host — set when the operator
     /// explicitly passed `--provider firebase` (lab targets).
     pub force_run: bool,
+    /// Shared coverage ledger.
+    pub coverage: Coverage,
 }
 
 /// `GET <base>/.json?shallow=true`; on 200 take the first key and read one
@@ -113,16 +117,37 @@ impl Scanner for FirebaseScanner {
         guard: &ScopeGuard,
         passive: bool,
     ) -> Result<Vec<Finding>, ScanError> {
-        if passive || (!self.force_run && !self.matches(url)) {
+        if passive {
             return Ok(Vec::new());
         }
-        if url
+        if !self.force_run && !self.matches(url) {
+            self.coverage
+                .endpoint_skipped_at(url.as_str(), SkipReason::HostGated);
+            return Ok(Vec::new());
+        }
+        let check = self.coverage.begin_check();
+        let result = if url
             .host_str()
             .is_some_and(|h| h.contains("firestore.googleapis.com"))
         {
             probe_firestore(client, url, guard).await
         } else {
             probe_rtdb(client, url, guard).await
+        };
+        match result {
+            Ok(findings) => {
+                let _ = check.finish(CheckState::Completed);
+                Ok(findings)
+            }
+            Err(error) => {
+                let state = if error.is_timeout() {
+                    CheckState::TimedOut
+                } else {
+                    CheckState::Failed
+                };
+                let _ = check.finish(state);
+                Err(error)
+            }
         }
     }
 }
@@ -257,7 +282,10 @@ mod tests {
 
     #[test]
     fn matches_firebase_hosts() {
-        let s = FirebaseScanner { force_run: false };
+        let s = FirebaseScanner {
+            force_run: false,
+            ..Default::default()
+        };
         assert!(s.matches(&Url::parse("https://x.firebaseio.com/.json").expect("url")));
         assert!(s.matches(&Url::parse("https://firestore.googleapis.com/v1/x").expect("url")));
         assert!(!s.matches(&Url::parse("https://example.com/.json").expect("url")));
@@ -278,11 +306,21 @@ mod tests {
                 .unwrap_or_default(),
         );
         // Without force_run the host gate skips probing entirely.
-        let gated = FirebaseScanner { force_run: false }
+        let gated_scanner = FirebaseScanner {
+            force_run: false,
+            ..Default::default()
+        };
+        let gated = gated_scanner
             .scan(&base, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
         assert!(gated.is_empty());
+        assert_eq!(gated_scanner.coverage.snapshot(0).endpoints_skipped, 1);
+        assert!(gated_scanner
+            .coverage
+            .endpoint_records()
+            .iter()
+            .any(|r| r.skip_reason == Some(SkipReason::HostGated)));
         assert!(
             server
                 .received_requests()
@@ -292,10 +330,17 @@ mod tests {
             "gated scanner sent requests"
         );
         // With force_run the probe runs against the lab host.
-        FirebaseScanner { force_run: true }
+        let forced_scanner = FirebaseScanner {
+            force_run: true,
+            ..Default::default()
+        };
+        forced_scanner
             .scan(&base, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        let coverage = forced_scanner.coverage.snapshot(0);
+        assert!(coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.vulnerability_checks_completed >= 1);
         assert!(
             !server
                 .received_requests()
@@ -304,6 +349,45 @@ mod tests {
                 .is_empty(),
             "forced scanner never probed"
         );
+    }
+
+    #[tokio::test]
+    async fn force_run_emits_finding_and_records_check() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "users": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 1,
+                "email": "a@example.test"
+            })))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&format!("{}/", server.uri())).expect("url");
+        let guard = guard_with(
+            Url::parse(&server.uri())
+                .expect("url")
+                .host_str()
+                .unwrap_or_default(),
+        );
+        let scanner = FirebaseScanner {
+            force_run: true,
+            ..Default::default()
+        };
+        let findings = scanner
+            .scan(&base, &Client::new_lab(), &guard, false)
+            .await
+            .expect("scan");
+        assert!(!findings.is_empty());
+        let coverage = scanner.coverage.snapshot(0);
+        assert!(coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.vulnerability_checks_completed >= 1);
     }
 
     #[test]

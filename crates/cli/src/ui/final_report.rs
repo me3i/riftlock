@@ -25,6 +25,8 @@ pub struct FinalReport<'a> {
     pub has_findings: bool,
 }
 
+type UrgentFindingGroup = (String, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
+
 /// Render the complete end-of-scan summary without writing to stdout.
 #[must_use]
 pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
@@ -32,10 +34,7 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
     let heavy_rule = "=".repeat(width);
     let light_rule = "-".repeat(width);
     let summary = summarize(report.findings);
-    let mut urgent: BTreeMap<
-        String,
-        (String, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>),
-    > = BTreeMap::new();
+    let mut urgent: BTreeMap<String, UrgentFindingGroup> = BTreeMap::new();
     for finding in report.findings {
         if !is_urgent_finding(finding) {
             continue;
@@ -572,6 +571,15 @@ mod tests {
         incomplete_coverage: bool,
         has_findings: bool,
     ) -> Vec<String> {
+        struct ResetColor;
+        impl Drop for ResetColor {
+            fn drop(&mut self) {
+                crate::ui::theme::unset_color_override();
+            }
+        }
+        let _g = crate::ui::theme::global_lock();
+        crate::ui::theme::set_color_override(false);
+        let _reset = ResetColor;
         let report = FinalReport {
             target: "https://example.test/",
             mode: "standard",
@@ -666,10 +674,12 @@ mod tests {
         let form_record = EndpointRecord {
             url: "https://example.test/submit".into(),
             outcome: EndpointOutcome::Tested,
+            skip_reason: None,
         };
         let api_record = EndpointRecord {
             url: "https://example.test/graphql".into(),
             outcome: EndpointOutcome::Tested,
+            skip_reason: None,
         };
         let inventory_report = FinalReport {
             target: "https://example.test/",
@@ -697,9 +707,11 @@ mod tests {
         assert!(inventory_text.contains("Forms: https://example.test/submit"));
         assert!(inventory_text.contains("APIs: https://example.test/graphql"));
 
-        let mut coverage = ScanCoverage::default();
-        coverage.endpoints_auth_required = 1;
-        coverage.endpoints_timed_out = 1;
+        let mut coverage = ScanCoverage {
+            endpoints_auth_required: 1,
+            endpoints_timed_out: 1,
+            ..Default::default()
+        };
         let coverage_report = render_for_with_coverage(&[], &coverage, true);
         assert!(coverage_report
             .iter()
@@ -728,7 +740,7 @@ mod tests {
             method: "POST".into(),
         })
         .expect("auth bypass evidence admitted");
-        let high_report = render_for(&[high.clone()]);
+        let high_report = render_for(std::slice::from_ref(&high));
         assert!(high_report.iter().any(
             |line| line.contains("[!] YOUR SITE HAS 1 PROBLEM THAT NEEDS FIXING (1 findings).")
         ));
@@ -763,8 +775,10 @@ mod tests {
             "Some pages were blocked by the site's firewall, required a login, or timed out and could not be tested."
         )));
 
-        let mut coverage = ScanCoverage::default();
-        coverage.vulnerability_checks_inconclusive = 1;
+        let coverage = ScanCoverage {
+            vulnerability_checks_inconclusive: 1,
+            ..Default::default()
+        };
         let findings_partial = render_for_with_verdict(
             &[ProofGate::admit(Evidence::AuthBypass {
                 endpoint: "https://example.test/login".into(),
@@ -785,7 +799,7 @@ mod tests {
         let clean_partial = render_for_with_verdict(&[], &ScanCoverage::default(), true, false);
         assert!(clean_partial
             .iter()
-            .any(|line| { line.contains("Scan status: NO FINDINGS (partial coverage)") }));
+            .any(|line| line.contains("Scan status: NO FINDINGS (partial coverage)")));
         assert!(clean_partial.iter().any(|line| line.contains(
             "Some pages were blocked by the site's firewall, required a login, or timed out and could not be tested."
         )));

@@ -61,7 +61,7 @@ Crate roles:
 
 1. Add a crate under `crates/scanners/<name>`, then add it to `[workspace] members` and `[workspace.dependencies]` in the root `Cargo.toml`.
 2. Implement `riftlock_core::Scanner` (`id`, `matches`, `scan`); add `DynamicScanner` if it probes discovered endpoints × params. Give it a `coverage` field and record every check outcome.
-3. Wire it in `crates/cli/src/main.rs`: import it, add it to both provider validation lists, derive `run_<name>`, construct it with the discovery inputs it needs, and call `push_scan!`. `Scanner` uses RPITIT and is not dyn-compatible, so dispatch stays on the concrete type.
+3. Wire it in `crates/cli/src/main.rs`: import it, add it to both provider validation lists, derive `run_<name>`, construct it with the discovery inputs it needs, pass `coverage: coverage.clone()`, and call `push_scan!`. `Scanner` uses RPITIT and is not dyn-compatible, so dispatch stays on the concrete type.
 4. Map any new `Evidence` variant through provenance, severity, and rule ID as above.
 5. Test with `wiremock`, including a checked negative and a WAF/inconclusive path.
 

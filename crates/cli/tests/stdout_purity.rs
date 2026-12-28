@@ -50,8 +50,7 @@ async fn json_stdout_is_one_parseable_document() {
     assert_eq!(
         std::path::Path::new(report_path)
             .parent()
-            .map(std::path::Path::to_str)
-            .flatten(),
+            .and_then(std::path::Path::to_str),
         Some(report_directory),
         "reported directory should contain the HTML report"
     );

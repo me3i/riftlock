@@ -5,7 +5,10 @@
 
 use regex::Regex;
 use riftlock_core::ScopedClient as Client;
-use riftlock_core::{Evidence, Finding, ProofError, ProofGate, ScanError, Scanner, ScopeGuard};
+use riftlock_core::{
+    CheckState, Coverage, EndpointOutcome, Evidence, Finding, ProofError, ProofGate, ScanError,
+    Scanner, ScopeGuard,
+};
 use std::sync::LazyLock;
 use url::Url;
 
@@ -15,6 +18,8 @@ use url::Url;
 pub struct ClientSideScanner {
     /// Script or HTML page URLs, absolute or relative to the target.
     pub endpoints: Vec<String>,
+    /// Shared coverage ledger.
+    pub coverage: Coverage,
 }
 
 /// DOM XSS sinks: a direct `innerHTML` assignment or React's escape hatch.
@@ -139,8 +144,12 @@ impl Scanner for ClientSideScanner {
             {
                 continue;
             }
-            if guard.check(&probe).is_ok() && !candidates.contains(&probe) {
-                candidates.push(probe);
+            if guard.check(&probe).is_ok() {
+                if !candidates.contains(&probe) {
+                    candidates.push(probe);
+                }
+            } else {
+                self.coverage.out_of_scope_endpoint_at(probe.as_str());
             }
         }
         let mut candidates = candidates.into_iter();
@@ -152,7 +161,9 @@ impl Scanner for ClientSideScanner {
                     break;
                 };
                 let client = client.clone();
+                let coverage = self.coverage.clone();
                 fetches.spawn(async move {
+                    let check = coverage.begin_check();
                     let resp = match client
                         .get(bundle.clone())
                         .timeout(std::time::Duration::from_secs(5))
@@ -160,7 +171,16 @@ impl Scanner for ClientSideScanner {
                         .await
                     {
                         Ok(resp) => resp,
-                        Err(_) => return None,
+                        Err(error) => {
+                            let (outcome, state) = if error.is_timeout() {
+                                (EndpointOutcome::TimedOut, CheckState::TimedOut)
+                            } else {
+                                (EndpointOutcome::Failed, CheckState::Failed)
+                            };
+                            coverage.endpoint_at(bundle.as_str(), outcome);
+                            let _ = check.finish(state);
+                            return None;
+                        }
                     };
                     let content_type = resp
                         .headers()
@@ -173,12 +193,16 @@ impl Scanner for ClientSideScanner {
                     let json = content_type.eq_ignore_ascii_case("application/json")
                         || content_type.to_ascii_lowercase().ends_with("+json");
                     if !resp.status().is_success() || json || (!is_script(&bundle) && !html) {
+                        let _ = check.finish(CheckState::Completed);
                         return None;
                     }
                     // Failed or oversized bundle reads are not valid empty source.
                     let Ok(source) = riftlock_core::body::text_limited_result(resp).await else {
+                        coverage.endpoint_at(bundle.as_str(), EndpointOutcome::Failed);
+                        let _ = check.finish(CheckState::Failed);
                         return None;
                     };
+                    let _ = check.finish(CheckState::Completed);
                     Some((bundle, source))
                 });
             }
@@ -325,6 +349,7 @@ mod tests {
         let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
         let scanner = ClientSideScanner {
             endpoints: vec!["/app.js".to_owned()],
+            ..Default::default()
         };
         let findings = scanner
             .scan(&base, &Client::new_lab(), &guard, false)
@@ -334,6 +359,12 @@ mod tests {
             findings.is_empty(),
             "static regex signals must not be reported as findings: {findings:?}"
         );
+        // findings is always empty by design (ProofGate rejects ClientSideFlaw
+        // as Heuristic); the implication findings > 0 => checks >= 1 is vacuous
+        // here, so this test verifies JoinSet Arc-shared coverage aggregation only.
+        let coverage = scanner.coverage.snapshot(0);
+        assert_eq!(coverage.vulnerability_checks_attempted, 2);
+        assert_eq!(coverage.vulnerability_checks_completed, 2);
     }
 
     #[tokio::test]
@@ -393,6 +424,7 @@ mod tests {
             .map(String::from)
             .chain([foreign.to_string()])
             .collect(),
+            ..Default::default()
         };
         let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
         let findings = scanner
@@ -424,6 +456,7 @@ mod tests {
             // Eight same-origin requests fit the scanner's concurrency cap;
             // the limiter permits a five-request burst then refills at 5/s.
             endpoints: (1..8).map(|n| format!("/page{n}")).collect(),
+            ..Default::default()
         };
         let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
         let findings = tokio::time::timeout(
@@ -473,6 +506,7 @@ mod tests {
         let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
         let scanner = ClientSideScanner {
             endpoints: vec!["/app.js".to_owned()],
+            ..Default::default()
         };
         let findings = scanner
             .scan(&base, &Client::new_lab(), &guard, false)
@@ -498,6 +532,7 @@ mod tests {
         let guard = ScopeGuard::new_lab(&[base.as_str()]).expect("guard");
         let scanner = ClientSideScanner {
             endpoints: vec!["/app.js".to_owned()],
+            ..Default::default()
         };
         let findings = scanner
             .scan(&base, &Client::new_lab(), &guard, false)

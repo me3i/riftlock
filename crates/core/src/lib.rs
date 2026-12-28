@@ -27,7 +27,7 @@ pub use config::{load as load_config, ConfigError, RiftlockConfig};
 pub use coverage::{
     classify, classify_baseline, error_outcome, is_auth_redirect, merge, scan_error_outcome,
     AccountingValidation, CheckError, CheckId, CheckState, Coverage, CoverageSnapshot,
-    EndpointOutcome, EndpointRecord, PendingCheck,
+    EndpointOutcome, EndpointRecord, PendingCheck, SkipReason,
 };
 pub use crawl::CrawlMetrics;
 pub use dns::{is_safe_ip, SafeResolve};

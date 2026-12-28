@@ -275,7 +275,7 @@ enum Command {
         /// Cookie value sent as the default Cookie header.
         #[arg(long)]
         cookie: Option<String>,
-        /// Provider scanner to run: auto|supabase|firebase|appwrite|nextjs|clerk|cache|path|graphql|ssrf|race|signedurl|prototype|smuggling|websocket|oauth|sse|clientside|supplychain|llm|grpc|generic|spa|openapi|auth|misconfig|infra.
+        /// Provider scanner to run: auto|supabase|firebase|appwrite|nextjs|clerk|cache|path|graphql|ssrf|race|signedurl|prototype|mass_assignment|smuggling|websocket|oauth|sse|clientside|supplychain|llm|grpc|generic|spa|openapi|auth|misconfig|infra.
         /// `auto` runs every scanner whose `matches()` accepts the URL.
         #[arg(long, default_value = "auto")]
         provider: String,
@@ -1124,6 +1124,7 @@ async fn run_scanners(
         && provider != "race"
         && provider != "signedurl"
         && provider != "prototype"
+        && provider != "mass_assignment"
         && provider != "smuggling"
         && provider != "websocket"
         && provider != "oauth"
@@ -1140,7 +1141,7 @@ async fn run_scanners(
         && provider != "infra"
     {
         eprintln!(
-            "error: unknown provider {provider} (supported: auto, supabase, firebase, appwrite, nextjs, clerk, cache, path, graphql, ssrf, race, signedurl, prototype, smuggling, websocket, oauth, sse, clientside, supplychain, llm, grpc, generic, spa, openapi, auth, misconfig, infra)"
+            "error: unknown provider {provider} (supported: auto, supabase, firebase, appwrite, nextjs, clerk, cache, path, graphql, ssrf, race, signedurl, prototype, mass_assignment, smuggling, websocket, oauth, sse, clientside, supplychain, llm, grpc, generic, spa, openapi, auth, misconfig, infra)"
         );
         return Err(EXIT_ERROR);
     }
@@ -1300,6 +1301,7 @@ async fn run_scanners(
     let run_race = provider == "auto" || provider == "race";
     let run_signedurl = provider == "auto" || provider == "signedurl";
     let run_prototype = provider == "auto" || provider == "prototype";
+    let run_mass_assignment = provider == "auto" || provider == "mass_assignment";
     let run_smuggling = provider == "auto" || provider == "smuggling";
     let run_websocket = provider == "auto" || provider == "websocket";
     let run_oauth = provider == "auto" || provider == "oauth";
@@ -1443,6 +1445,7 @@ async fn run_scanners(
     });
     let firebase = run_firebase.then_some(FirebaseScanner {
         force_run: provider == "firebase",
+        coverage: coverage.clone(),
     });
     let appwrite = run_appwrite.then_some(AppwriteScanner {
         force_run: provider == "appwrite",
@@ -1468,6 +1471,7 @@ async fn run_scanners(
             .filter(|e| e.contains("admin"))
             .cloned()
             .collect(),
+        coverage: coverage.clone(),
     });
     let graphql = run_graphql.then(|| riftlock_scanner_graphql::GraphQLScanner {
         // GraphQL endpoints discovered by AST.
@@ -1500,6 +1504,15 @@ async fn run_scanners(
         endpoint_methods: endpoint_methods.clone(),
         coverage: coverage.clone(),
     });
+    let mass_assignment = run_mass_assignment.then(|| {
+        riftlock_scanner_mass_assignment::MassAssignmentScanner {
+            sessions: sessions.clone(),
+            endpoints: endpoints.clone(),
+            endpoint_methods: endpoint_methods.clone(),
+            lab_guard: lab_guard.clone(),
+            coverage: coverage.clone(),
+        }
+    });
     let smuggling = run_smuggling.then(|| SmugglingScanner {
         coverage: coverage.clone(),
         ..SmugglingScanner::default()
@@ -1518,12 +1531,14 @@ async fn run_scanners(
         sessions: sessions.clone(),
         endpoints: endpoints.clone(),
         endpoint_methods: endpoint_methods.clone(),
+        coverage: coverage.clone(),
         ..SseScanner::default()
     });
     let clientside = run_clientside.then(|| ClientSideScanner {
         // Discovery merges crawler URLs (script srcs included) into
         // `endpoints`; that is the bundle list.
         endpoints: endpoints.clone(),
+        coverage: coverage.clone(),
     });
     let supplychain = run_supplychain.then(|| SupplyChainScanner {
         coverage: coverage.clone(),
@@ -1654,6 +1669,7 @@ async fn run_scanners(
     push_scan!("Race", race, metered);
     push_scan!("SignedUrl", signedurl, metered);
     push_scan!("Prototype", prototype, metered);
+    push_scan!("MassAssignment", mass_assignment, metered);
     push_scan!("Smuggling", smuggling, metered);
     push_scan!("WebSocket", websocket, metered);
     push_scan!("OAuth", oauth, metered);
@@ -2053,9 +2069,9 @@ fn handle_generic_event(
                 riftlock_core::logln!("{line}");
             }
         }
-        GenericEvent::EndpointSkipped { endpoint } => {
+        GenericEvent::EndpointSkipped { endpoint, reason } => {
             seen.insert(endpoint.clone());
-            riftlock_core::logln!("  [~] {endpoint} (not probeable: out of scope or duplicate)");
+            riftlock_core::logln!("  [~] {endpoint} (skipped: {reason})");
         }
         GenericEvent::EndpointsStarted { endpoints, .. } => *expected = endpoints,
     }
@@ -4257,7 +4273,7 @@ mod tests {
         }
         assert_eq!(findings.len(), 55);
         findings.extend(restore_checkpoint_findings(
-            &streamed.iter().cloned().collect::<Vec<_>>(),
+            &streamed.to_vec(),
             None,
         ));
         findings.push(

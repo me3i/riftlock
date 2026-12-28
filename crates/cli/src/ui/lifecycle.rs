@@ -567,7 +567,11 @@ pub fn render_untested_surface(records: &[EndpointRecord], unreached: &[String])
             } else {
                 String::new()
             };
-            body.push(format!("    - {}{suffix}", endpoint_path(&record.url)));
+            let reason = record
+                .skip_reason
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            body.push(format!("    - {}{reason}{suffix}", endpoint_path(&record.url)));
         }
     }
     if body.is_empty() {
@@ -1167,6 +1171,7 @@ mod tests {
         EndpointRecord {
             url: url.to_owned(),
             outcome,
+            skip_reason: None,
         }
     }
 

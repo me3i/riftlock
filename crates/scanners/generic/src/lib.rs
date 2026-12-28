@@ -224,7 +224,10 @@ pub enum GenericEvent {
     },
     /// A discovered endpoint the aggressive pass will not probe: another
     /// host, unparseable, a duplicate, or the scanned URL itself.
-    EndpointSkipped { endpoint: String },
+    EndpointSkipped {
+        endpoint: String,
+        reason: riftlock_core::SkipReason,
+    },
     /// A proof-gated finding admitted by the Generic scanner.
     Finding(Evidence),
 }
@@ -1005,7 +1008,7 @@ pub fn scan_secrets(
             },
         )?;
     }
-    for _ in JWT.find_iter(body) {
+    if JWT.is_match(body) {
         emit_unique(
             findings,
             seen,
@@ -1017,7 +1020,6 @@ pub fn scan_secrets(
                 data_type: "jwt_token".to_owned(),
             },
         )?;
-        break;
     }
     // A JWT whose decoded payload carries `role: "admin"` or a password
     // field leaks an authorization decision in a forgeable token.
@@ -1955,9 +1957,16 @@ async fn fuzz_endpoints(
                 .ok()
                 .is_some_and(|u| u.as_str() == base.as_str() || targets.contains(&u));
             if !tested {
+                let reason = match base.join(endpoint) {
+                    Ok(u) if u.as_str() == base.as_str() || targets.contains(&u) => {
+                        riftlock_core::SkipReason::Duplicate
+                    }
+                    _ => riftlock_core::SkipReason::OutOfScope,
+                };
                 let _ = events
                     .send(GenericEvent::EndpointSkipped {
                         endpoint: endpoint.clone(),
+                        reason,
                     })
                     .await;
             }
@@ -5285,7 +5294,7 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             match event {
                 GenericEvent::EndpointsStarted { total, .. } => planned = Some(total),
-                GenericEvent::EndpointSkipped { endpoint } => skipped.push(endpoint),
+                GenericEvent::EndpointSkipped { endpoint, .. } => skipped.push(endpoint),
                 _ => {}
             }
         }

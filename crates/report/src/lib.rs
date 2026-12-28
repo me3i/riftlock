@@ -79,6 +79,8 @@ pub fn rule_id(evidence: &Evidence) -> &'static str {
         Evidence::Idor { .. } => "Idor",
         Evidence::NoSqlInjection { .. } => "NoSqlInjection",
         Evidence::MassAssignment { .. } => "MassAssignment",
+        Evidence::DiscoveredJsonWrite { .. } => "DiscoveredJsonWrite",
+        Evidence::MassAssignmentProof { .. } => "MassAssignmentProof",
         Evidence::JwtVulnerability { .. } => "JwtVulnerability",
         Evidence::SensitiveDataExposure { .. } => "SensitiveDataExposure",
         Evidence::GraphQLIntrospection { .. } => "GraphQLIntrospection",
@@ -230,7 +232,10 @@ pub fn plain_title(variant: &str) -> String {
         "XxeExtraction" => "Uploaded XML may expose server data".into(),
         "NoSqlInjection" => "Database input may bypass access checks".into(),
         "PrivilegeEscalation" => "A basic account may gain administrator access".into(),
-        "MassAssignment" => "Users may change protected account settings".into(),
+        "MassAssignment" | "MassAssignmentProof" => {
+            "Users may change protected account settings".into()
+        }
+        "DiscoveredJsonWrite" => "JSON write endpoint discovered".into(),
         "WriteProof" => "Visitors may change information they should not control".into(),
         "BusinessLogicBypass" => "A site rule can be bypassed".into(),
         "SensitiveDataExposure" => "Files are reachable without a login".into(),

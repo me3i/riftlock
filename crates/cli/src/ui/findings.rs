@@ -199,6 +199,20 @@ fn describe_message(evidence: &Evidence) -> Option<String> {
             param,
             payload,
         } => Some(format!("Mass assignment at {url} (field {param} set to {payload})")),
+        Evidence::DiscoveredJsonWrite {
+            url,
+            method,
+            content_type,
+        } => Some(format!("JSON write endpoint discovered at {url} ({method}, {content_type})")),
+        Evidence::MassAssignmentProof {
+            url,
+            param,
+            payload,
+            baseline_value,
+            observed_value,
+        } => Some(format!(
+            "Mass assignment proof at {url} (field {param}, payload {payload}, baseline {baseline_value}, observed {observed_value})"
+        )),
         Evidence::JwtVulnerability { endpoint, issue } => Some(format!("JWT vulnerability ({issue}) at {endpoint}")),
         Evidence::SensitiveDataExposure { url, data_type } => Some(format!("Sensitive data exposure ({data_type}) at {url}")),
         Evidence::GraphQLIntrospection { endpoint } => Some(format!("GraphQL introspection enabled at {endpoint}")),
@@ -574,5 +588,32 @@ mod tests {
         })];
         let (critical, high, medium, warnings) = severity_counts(&findings, &chains);
         assert_eq!((critical, high, medium, warnings), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn human_renderer_shows_mass_assignment_proof_and_json_write_fields() {
+        let proof = Evidence::MassAssignmentProof {
+            url: "https://x/api/profile".into(),
+            param: "isAdmin".into(),
+            payload: "true".into(),
+            baseline_value: "false".into(),
+            observed_value: "true".into(),
+        };
+        let (_, msg) = describe(&proof).expect("MassAssignmentProof rendered");
+        assert!(msg.contains("https://x/api/profile"), "{msg}");
+        assert!(msg.contains("isAdmin"), "{msg}");
+        assert!(msg.contains("true"), "{msg}");
+        assert!(msg.contains("baseline false"), "{msg}");
+        assert!(msg.contains("observed true"), "{msg}");
+
+        let discovered = Evidence::DiscoveredJsonWrite {
+            url: "https://x/api/profile".into(),
+            method: "PATCH".into(),
+            content_type: "application/json".into(),
+        };
+        let (_, dmsg) = describe(&discovered).expect("DiscoveredJsonWrite rendered");
+        assert!(dmsg.contains("https://x/api/profile"), "{dmsg}");
+        assert!(dmsg.contains("PATCH"), "{dmsg}");
+        assert!(dmsg.contains("application/json"), "{dmsg}");
     }
 }

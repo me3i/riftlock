@@ -4,8 +4,8 @@
 use regex::Regex;
 use riftlock_core::ScopedClient as Client;
 use riftlock_core::{
-    Coverage, DiscoveryContext, DynamicScanner, EndpointOutcome, Evidence, Finding, ProofGate,
-    ScanError, Scanner, ScopeGuard, SessionMatrix,
+    CheckState, Coverage, DiscoveryContext, DynamicScanner, EndpointOutcome, Evidence, Finding,
+    ProofGate, ScanError, Scanner, ScopeGuard, SessionMatrix, SkipReason,
 };
 use riftlock_fingerprint::bundle_urls;
 use std::pin::Pin;
@@ -162,35 +162,68 @@ impl Scanner for NextJsScanner {
         }
         // Server Action invocations are POSTs; read depth never sends them.
         if guard.is_read_only() {
+            self.coverage
+                .endpoint_skipped_at(url.as_str(), SkipReason::ReadOnly);
             return Ok(Vec::new());
         }
         guard.check_active(url)?;
         let mut findings = Vec::new();
         let (action_ids, guest_status) = self.discover_actions(url, client, guard).await?;
         for action_id in action_ids {
+            let check = self.coverage.begin_check();
             // Unauthenticated action probe: measured, never assumed.
             let (unauth_status, unauth_executed) =
-                NextJsScanner::probe_action(client, url, &action_id, None).await?;
+                match NextJsScanner::probe_action(client, url, &action_id, None).await {
+                    Ok(res) => res,
+                    Err(error) => {
+                        let state = if error.is_timeout() {
+                            CheckState::TimedOut
+                        } else {
+                            CheckState::Failed
+                        };
+                        let _ = check.finish(state);
+                        return Err(error);
+                    }
+                };
             if !unauth_executed {
+                let _ = check.finish(CheckState::Completed);
                 continue;
             }
             // Authenticated tier, measured only when a session is available;
             // otherwise fall back to the measured guest baseline of the app.
             let auth_status = match self.sessions.user_a.as_deref() {
-                Some(cookie) => Some(
-                    NextJsScanner::probe_action(client, url, &action_id, Some(cookie))
-                        .await?
-                        .0,
-                ),
+                Some(cookie) => {
+                    match NextJsScanner::probe_action(client, url, &action_id, Some(cookie)).await {
+                        Ok((status, _)) => Some(status),
+                        Err(error) => {
+                            let state = if error.is_timeout() {
+                                CheckState::TimedOut
+                            } else {
+                                CheckState::Failed
+                            };
+                            let _ = check.finish(state);
+                            return Err(error);
+                        }
+                    }
+                }
                 None => None,
             };
-            findings.push(ProofGate::admit(Evidence::Differential {
+            match ProofGate::admit(Evidence::Differential {
                 without_key: unauth_status,
                 with_key: auth_status.unwrap_or(guest_status),
                 inverted: false,
                 cross_tenant: false,
                 note: Some("nextjs_action_bypass".to_owned()),
-            })?);
+            }) {
+                Ok(finding) => {
+                    findings.push(finding);
+                    let _ = check.finish(CheckState::Completed);
+                }
+                Err(error) => {
+                    let _ = check.finish(CheckState::Failed);
+                    return Err(error.into());
+                }
+            }
         }
         Ok(findings)
     }
@@ -214,11 +247,15 @@ impl DynamicScanner for NextJsScanner {
         Box::pin(async move {
             // Server Action invocations are POSTs; read depth never sends them.
             if guard.is_read_only() {
+                self.coverage
+                    .endpoint_skipped_at(url.as_str(), SkipReason::ReadOnly);
                 return Ok(Vec::new());
             }
             guard.check_active(&url)?;
             let mut findings = Vec::new();
             let Some(user_a) = ctx.sessions.user_a.as_deref() else {
+                self.coverage
+                    .endpoint_skipped_at(url.as_str(), SkipReason::NoSession);
                 return Ok(findings);
             };
             for endpoint in &ctx.endpoints {
@@ -231,34 +268,70 @@ impl DynamicScanner for NextJsScanner {
                     continue;
                 }
                 for action_id in &self.action_ids {
-                    let guest = client
+                    let check = self.coverage.begin_check();
+                    let guest = match client
                         .post(probe.clone())
                         .header("Next-Action", action_id)
                         .header("Content-Type", "text/plain;charset=UTF-8")
                         .body("[]")
                         .send()
-                        .await?;
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err(error) => {
+                            let state = if error.is_timeout() {
+                                CheckState::TimedOut
+                            } else {
+                                CheckState::Failed
+                            };
+                            let _ = check.finish(state);
+                            return Err(error);
+                        }
+                    };
                     if guest.status().as_u16() != 401 {
+                        let _ = check.finish(CheckState::Completed);
                         continue;
                     }
-                    let keyed = client
+                    let keyed = match client
                         .post(probe.clone())
                         .header("Next-Action", action_id)
                         .header("Content-Type", "text/plain;charset=UTF-8")
                         .header("Authorization", format!("Bearer {user_a}"))
                         .body("[]")
                         .send()
-                        .await?;
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err(error) => {
+                            let state = if error.is_timeout() {
+                                CheckState::TimedOut
+                            } else {
+                                CheckState::Failed
+                            };
+                            let _ = check.finish(state);
+                            return Err(error);
+                        }
+                    };
                     if keyed.status().as_u16() == 200 {
-                        findings.push(ProofGate::admit(Evidence::Differential {
+                        match ProofGate::admit(Evidence::Differential {
                             without_key: 401,
                             with_key: 200,
                             inverted: false,
                             cross_tenant: false,
                             note: Some("nextjs_action".to_owned()),
-                        })?);
+                        }) {
+                            Ok(finding) => {
+                                findings.push(finding);
+                                let _ = check.finish(CheckState::Completed);
+                            }
+                            Err(error) => {
+                                let _ = check.finish(CheckState::Failed);
+                                return Err(error.into());
+                            }
+                        }
                         break;
                     }
+                    let _ = check.finish(CheckState::Completed);
                 }
             }
             Ok(findings)
@@ -338,7 +411,11 @@ mod tests {
         let findings = Scanner::scan(&scanner, &base, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        assert!(!findings.is_empty());
         assert_eq!(findings.len(), 1);
+        let coverage = scanner.coverage.snapshot(0);
+        assert!(coverage.vulnerability_checks_attempted >= 1);
+        assert!(coverage.vulnerability_checks_completed >= 1);
         // without_key = measured unauth action status; with_key falls back to
         // the measured guest baseline (root GET = 200) with no session.
         assert!(matches!(

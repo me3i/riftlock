@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 /// Bumped when the checkpoint layout changes; a loader refuses files from
 /// another version instead of misreading them.
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 
 /// The scan settings a resume restores (the resolved `ScanOptions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +215,7 @@ impl Checkpoint {
             .map_err(|e| format!("cannot parse checkpoint {}: {e}", path.display()))?;
         if ck.checkpoint_version != CHECKPOINT_VERSION {
             return Err(format!(
-                "checkpoint version {} is not supported (expected {CHECKPOINT_VERSION})",
+                "checkpoint version {} is not supported (expected {CHECKPOINT_VERSION}); start a fresh scan without --resume",
                 ck.checkpoint_version
             ));
         }
@@ -566,5 +566,23 @@ mod tests {
         assert!(Checkpoint::load("scan-test-old").is_ok());
         ck.remove();
         assert!(Checkpoint::load("scan-test-old").is_err());
+    }
+
+    #[test]
+    fn v1_checkpoint_fails_with_actionable_error() {
+        let mut ck = sample();
+        ck.scan_id = "scan-test-v1".into();
+        ck.checkpoint_version = 1;
+        ck.save();
+        let err = Checkpoint::load("scan-test-v1").expect_err("v1 checkpoint must be rejected");
+        ck.remove();
+        assert!(
+            err.contains("checkpoint version 1 is not supported (expected 2)"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("without --resume"),
+            "error should be actionable: {err}"
+        );
     }
 }

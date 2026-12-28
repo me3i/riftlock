@@ -2,6 +2,6 @@
 /dist/
 /graphify-out/
 *.html
-/riftlock-checkpoint-scan-*.json
+**/riftlock-checkpoint-scan-*.json
 /riftlock-report.sarif
 .specify/

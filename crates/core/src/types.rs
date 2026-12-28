@@ -495,6 +495,32 @@ pub enum Evidence {
         /// The value assigned to the privilege field.
         payload: String,
     },
+    /// A JSON write endpoint discovered via an active write probe.
+    /// Write-class — requires a [`LabGuard`](crate::LabGuard).
+    DiscoveredJsonWrite {
+        /// The endpoint URL that accepted a JSON write.
+        url: String,
+        /// HTTP method accepted (`POST`, `PUT`, or `PATCH`).
+        method: String,
+        /// Response or request content type observed (e.g. `application/json`).
+        content_type: String,
+    },
+    /// Verified mass-assignment proof: a baseline read did not show the
+    /// privilege value, a JSON write injected it, and a read-back observed
+    /// the injected value persisted. Write-class — requires a
+    /// [`LabGuard`](crate::LabGuard).
+    MassAssignmentProof {
+        /// The endpoint whose request body was mutated.
+        url: String,
+        /// The privilege field that was injected.
+        param: String,
+        /// The value assigned to the privilege field.
+        payload: String,
+        /// Redacted baseline value observed before the write.
+        baseline_value: String,
+        /// Value observed on read-back after the write.
+        observed_value: String,
+    },
     /// A decoded JWT revealed a sensitive claim (`role: "admin"`, a
     /// password) or an accepted `alg: none` token proved an auth bypass.
     JwtVulnerability {
@@ -665,6 +691,7 @@ impl Evidence {
             | Self::SqlInjection { .. }
             | Self::ReflectedXss { .. }
             | Self::NoSqlInjection { .. }
+            | Self::MassAssignmentProof { .. }
             | Self::CommandInjection { .. }
             | Self::LfiRead { .. }
             | Self::SstiReflection { .. }

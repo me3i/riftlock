@@ -7,6 +7,52 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Why an endpoint received [`EndpointOutcome::Skipped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// Required session credentials were not supplied.
+    NoSession,
+    /// Skipped because the scan is read-only.
+    ReadOnly,
+    /// Skipped because no LabGuard was authorized for write-class probes.
+    NoLabGuard,
+    /// Rejected by scope rules before sending a request.
+    OutOfScope,
+    /// Target host did not match the scanner's provider gate.
+    HostGated,
+    /// Target scheme is not plain HTTP (required for raw socket probes).
+    NonHttp,
+    /// Already covered by another candidate in the same pass.
+    Duplicate,
+    /// Other checked-negative skip without a more specific reason.
+    Other,
+}
+
+impl SkipReason {
+    /// Stable lowercase label for logs and reports.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSession => "no_session",
+            Self::ReadOnly => "read_only",
+            Self::NoLabGuard => "no_lab_guard",
+            Self::OutOfScope => "out_of_scope",
+            Self::HostGated => "host_gated",
+            Self::NonHttp => "non_http",
+            Self::Duplicate => "duplicate",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Why an endpoint ended up outside the successfully-tested set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -176,6 +222,8 @@ pub struct EndpointRecord {
     pub url: String,
     /// The strongest outcome recorded for that URL.
     pub outcome: EndpointOutcome,
+    /// Why the endpoint was skipped, when `outcome` is [`EndpointOutcome::Skipped`].
+    pub skip_reason: Option<SkipReason>,
 }
 
 #[derive(Debug, Default)]
@@ -199,6 +247,8 @@ struct Inner {
     /// URL-keyed dispositions for the untested-surface report. Merged with
     /// [`merge`], so a later success upgrades an earlier miss.
     endpoints: std::sync::Mutex<BTreeMap<String, EndpointOutcome>>,
+    /// Reasons recorded for endpoints whose merged outcome is `Skipped`.
+    skip_reasons: std::sync::Mutex<BTreeMap<String, SkipReason>>,
     /// Endpoints whose baseline made payloads pointless. A hash set gives
     /// scanners an O(1) membership check per endpoint rather than rescanning
     /// the payload list (or the BTreeMap) for every probe.
@@ -231,8 +281,15 @@ impl Inner {
             .entry(url.to_owned())
             .and_modify(|best| *best = merge(*best, outcome))
             .or_insert(outcome);
-        let blocked = blocks_endpoint(*merged);
+        let final_outcome = *merged;
+        let blocked = blocks_endpoint(final_outcome);
         drop(endpoints);
+        if final_outcome != EndpointOutcome::Skipped {
+            self.skip_reasons
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(url);
+        }
         let mut set = self
             .blocked
             .lock()
@@ -241,6 +298,23 @@ impl Inner {
             set.insert(url.to_owned());
         } else {
             set.remove(url);
+        }
+    }
+
+    fn endpoint_skipped_at(&self, url: &str, reason: SkipReason) {
+        self.endpoint_at(url, EndpointOutcome::Skipped);
+        let still_skipped = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .is_some_and(|outcome| *outcome == EndpointOutcome::Skipped);
+        if still_skipped {
+            self.skip_reasons
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(url.to_owned())
+                .or_insert(reason);
         }
     }
 
@@ -388,6 +462,12 @@ impl Coverage {
         self.record(|inner| inner.endpoint_at(url, outcome));
     }
 
+    /// Record a URL-keyed [`EndpointOutcome::Skipped`] disposition along with
+    /// the reason it was skipped.
+    pub fn endpoint_skipped_at(&self, url: &str, reason: SkipReason) {
+        self.record(|inner| inner.endpoint_skipped_at(url, reason));
+    }
+
     /// Record that an endpoint's baseline makes every later payload pointless
     /// (authentication wall, WAF cutoff, or a dead route). This updates the
     /// O(1) blocked set immediately, before the endpoint task finishes, so
@@ -434,7 +514,7 @@ impl Coverage {
 
     /// URL-keyed [`Self::out_of_scope_endpoint`].
     pub fn out_of_scope_endpoint_at(&self, url: &str) {
-        self.endpoint_at(url, EndpointOutcome::Skipped);
+        self.endpoint_skipped_at(url, SkipReason::OutOfScope);
         self.scope_rejected_check();
     }
 
@@ -443,6 +523,12 @@ impl Coverage {
     /// untested surface is a property of the whole scan.
     #[must_use]
     pub fn endpoint_records(&self) -> Vec<EndpointRecord> {
+        let reasons = self
+            .shared
+            .skip_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.shared
             .endpoints
             .lock()
@@ -451,6 +537,11 @@ impl Coverage {
             .map(|(url, outcome)| EndpointRecord {
                 url: url.clone(),
                 outcome: *outcome,
+                skip_reason: if *outcome == EndpointOutcome::Skipped {
+                    reasons.get(url).copied()
+                } else {
+                    None
+                },
             })
             .collect()
     }

@@ -2007,6 +2007,7 @@ dependencies = [
  "riftlock-scanner-grpc",
  "riftlock-scanner-infra",
  "riftlock-scanner-llm",
+ "riftlock-scanner-mass-assignment",
  "riftlock-scanner-misconfig",
  "riftlock-scanner-nextjs",
  "riftlock-scanner-oauth",
@@ -2241,6 +2242,18 @@ version = "0.1.0"
 dependencies = [
  "reqwest",
  "riftlock-core",
+ "tokio",
+ "url",
+ "wiremock",
+]
+
+[[package]]
+name = "riftlock-scanner-mass-assignment"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "riftlock-core",
+ "serde_json",
  "tokio",
  "url",
  "wiremock",
