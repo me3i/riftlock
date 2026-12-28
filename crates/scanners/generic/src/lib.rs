@@ -849,6 +849,16 @@ fn access_marker(status: u16, body: &str) -> Option<&'static str> {
     (status == 200).then(|| dashboard_marker(body)).flatten()
 }
 
+/// Record one completed check for each finding emitted by a passive
+/// inspection of an already-fetched response body (such as `scan_secrets`,
+/// sensitive-path disclosure, or anonymous dashboard markers). Ensures the
+/// `findings > 0 => checks_attempted >= 1` invariant holds in every depth.
+fn record_passive_checks(coverage: &Coverage, before: usize, after: usize) {
+    for _ in before..after {
+        let _ = coverage.begin_check().finish(CheckState::Completed);
+    }
+}
+
 /// Push `evidence` unless (class, url, param) already produced a finding:
 /// first proof wins, heuristics never reach the report.
 fn emit_unique(
@@ -2385,6 +2395,7 @@ async fn fuzz_one_endpoint(
                 // A sensitive path that answers 401/403 still confirms the
                 // route exists; report the disclosure, never broken access.
                 if is_sensitive_path(endpoint.path()) && matches!(status.as_u16(), 401 | 403) {
+                    let before = findings.len();
                     emit_unique(
                         &mut findings,
                         &mut seen,
@@ -2396,6 +2407,7 @@ async fn fuzz_one_endpoint(
                             status: status.as_u16(),
                         },
                     )?;
+                    record_passive_checks(coverage, before, findings.len());
                 }
                 if !(status.is_success() || status.is_redirection()) {
                     outcome = merge(outcome, classify(status.as_u16()));
@@ -2409,6 +2421,7 @@ async fn fuzz_one_endpoint(
                 endpoint_limited.store(false, Ordering::Relaxed);
                 // The baseline GET is the one full-body fetch of this endpoint:
                 // scan it for live secrets and sensitive JWT claims.
+                let before_passive = findings.len();
                 scan_secrets(endpoint.as_str(), &baseline_body, &mut findings, &mut seen)?;
                 // Anonymous by construction (no session is ever sent): a
                 // sensitive path serving signed-in UI is the proof.
@@ -2427,6 +2440,7 @@ async fn fuzz_one_endpoint(
                         )?;
                     }
                 }
+                record_passive_checks(coverage, before_passive, findings.len());
                 // No real parameters means nothing active to fuzz: the
                 // baseline request above is this endpoint's only traffic.
                 // A login-shaped route is the exception — its credential
@@ -3333,6 +3347,7 @@ impl GenericScanner {
                 // Existence disclosure only: a denial is not access proof, and no
                 // payload follows a terminal baseline.
                 if is_sensitive_path(url.path()) && matches!(page_status_code, 401 | 403) {
+                    let before = findings.len();
                     emit_unique(
                         &mut findings,
                         &mut seen,
@@ -3344,6 +3359,7 @@ impl GenericScanner {
                             status: page_status_code,
                         },
                     )?;
+                    record_passive_checks(&self.coverage, before, findings.len());
                 }
                 self.coverage.endpoint_at(url.as_str(), baseline_outcome);
                 self.coverage.mark_blocked(url.as_str());
@@ -3356,6 +3372,7 @@ impl GenericScanner {
             // A 401/403 baseline returned above, so only access markers remain.
             if is_sensitive_path(url.path()) {
                 if let Some(marker) = access_marker(page_status.as_u16(), &page) {
+                    let before = findings.len();
                     emit_unique(
                         &mut findings,
                         &mut seen,
@@ -3367,6 +3384,7 @@ impl GenericScanner {
                             dashboard_marker: marker.to_owned(),
                         },
                     )?;
+                    record_passive_checks(&self.coverage, before, findings.len());
                 }
             }
             // scraper::Html is not Send: parse and extract before any await.
@@ -3376,7 +3394,9 @@ impl GenericScanner {
             };
             // The page GET is a full body the scan already paid for: scan it for
             // live secrets before the SPA check can skip the rest of the run.
+            let before_secrets = findings.len();
             scan_secrets(url.as_str(), &page, &mut findings, &mut seen)?;
+            record_passive_checks(&self.coverage, before_secrets, findings.len());
             // Aggressive pass on the crawler-discovered endpoints (GET params +
             // OPTIONS→POST), sharing one request budget across the whole scan.
             // Runs before the SPA-shell skip below: the shell hands static form
@@ -3434,6 +3454,7 @@ impl GenericScanner {
                         url: url.as_str().to_owned(),
                         form_action: form.action.as_str().to_owned(),
                     })?);
+                    let _ = self.coverage.begin_check().finish(CheckState::Completed);
                 }
                 // Weaponized SQLi auth bypass: wrong credentials must fail
                 // first, else the form is a backdoor, not SQLi evidence.
@@ -6265,6 +6286,40 @@ mod tests {
         // A long but word-like value is not a secret.
         assert!(!looks_random("aaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(!looks_random("this_is_a_long_readable_identifier"));
+    }
+
+    #[tokio::test]
+    async fn read_mode_passive_secret_registers_check() {
+        let token = "b7Qm2Xz9Lp4Vt8Rw3Nc6Kd1Hs5Jg0Fa";
+        let body = format!("<html><body>const secret_token = '{token}';</body></html>");
+        let (_server, base, guard) = start_page(&body).await;
+        let coverage = Coverage::default();
+        let scanner = GenericScanner {
+            force_run: true,
+            depth: Depth::Read,
+            authenticated: false,
+            endpoints: Vec::new(),
+            coverage: coverage.clone(),
+            events: None,
+        };
+        let findings = scanner
+            .scan(&base, &scan_client(), &guard, false)
+            .await
+            .expect("scan");
+        assert!(
+            !findings.is_empty(),
+            "read-mode passive secret path should emit a finding"
+        );
+        let snap = coverage.snapshot(1);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must register vulnerability_checks_attempted >= 1, got {}",
+            snap.vulnerability_checks_attempted
+        );
+        assert!(
+            coverage.finalize().reconciles(),
+            "passive checks must be terminated cleanly"
+        );
     }
 
     #[tokio::test]

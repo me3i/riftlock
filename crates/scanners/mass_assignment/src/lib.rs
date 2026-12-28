@@ -255,6 +255,15 @@ impl Scanner for MassAssignmentScanner {
             set.into_iter().collect()
         };
 
+        if candidates.is_empty() {
+            riftlock_core::logln!(
+                "[-] MassAssignment skipped: no POST/PUT/PATCH endpoints in method metadata (requires OpenAPI or form-POST discovery)"
+            );
+            self.coverage
+                .endpoint_skipped_at(url.as_str(), SkipReason::Other);
+            return Ok(findings);
+        }
+
         let mut discovered_recorded = BTreeSet::new();
         let mut probes = 0usize;
 
@@ -571,5 +580,86 @@ mod tests {
             "should not emit MassAssignmentProof when field did not persist"
         );
         assert!(coverage.snapshot(1).vulnerability_checks_attempted >= 1);
+    }
+
+    #[tokio::test]
+    async fn realistic_discovery_post_endpoint_attributed_to_tested_url() {
+        let server = MockServer::start().await;
+        let elevated = Arc::new(AtomicBool::new(false));
+        let elevated_read = Arc::clone(&elevated);
+        let elevated_write = Arc::clone(&elevated);
+
+        Mock::given(method("GET"))
+            .and(path("/api/me"))
+            .respond_with(move |_req: &Request| {
+                let body = if elevated_read.load(Ordering::SeqCst) {
+                    json!({ "id": 1, "isAdmin": true, "role": "user" })
+                } else {
+                    json!({ "id": 1, "isAdmin": false, "role": "user" })
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/users/update"))
+            .respond_with(move |req: &Request| {
+                if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                    if v.get("isAdmin") == Some(&Value::Bool(true)) {
+                        elevated_write.store(true, Ordering::SeqCst);
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(json!({ "updated": true }))
+            })
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        let url = Url::parse(&uri).expect("url");
+        let guard = ScopeGuard::new_lab(&[uri.as_str()]).expect("guard");
+        let client = Client::new_lab();
+        let coverage = Coverage::default();
+        let scanner = MassAssignmentScanner {
+            endpoints: vec![
+                "/".into(),
+                "/api/me".into(),
+                "/api/v1/users/update".into(),
+            ],
+            endpoint_methods: vec![
+                DiscoveredEndpoint {
+                    path: "/".into(),
+                    method: "GET".into(),
+                },
+                DiscoveredEndpoint {
+                    path: "/api/me".into(),
+                    method: "GET".into(),
+                },
+                DiscoveredEndpoint {
+                    path: "/api/v1/users/update".into(),
+                    method: "POST".into(),
+                },
+            ],
+            lab_guard: Some(LabGuard::new_unsafe()),
+            coverage: coverage.clone(),
+            ..MassAssignmentScanner::default()
+        };
+
+        let findings = scanner
+            .scan(&url, &client, &guard, false)
+            .await
+            .expect("scan succeeds");
+        let proof = findings
+            .iter()
+            .find_map(|f| match f.evidence() {
+                Evidence::MassAssignmentProof { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .expect("MassAssignmentProof emitted for POST /api/v1/users/update");
+        assert!(
+            proof.ends_with("/api/v1/users/update"),
+            "proof should be attributed to tested endpoint, got {proof}"
+        );
+        assert!(coverage.snapshot(3).vulnerability_checks_attempted >= 1);
     }
 }

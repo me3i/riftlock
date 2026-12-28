@@ -165,15 +165,30 @@ pub fn severity_of(evidence: &Evidence) -> Severity {
 /// proven. An unverified sensitive-data match stays High until verified;
 /// everything else keeps its evidence tier, so confidence can only raise a
 /// provisional finding to its confirmed tier, never lower it.
+fn is_static_js_bundle(url: &str) -> bool {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .to_ascii_lowercase();
+    path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")
+}
+
 #[must_use]
 pub fn severity_for(evidence: &Evidence, confidence: Confidence) -> Severity {
-    if confidence == Confidence::Potential
-        && matches!(
-            evidence,
-            Evidence::SensitiveDataExposure { .. } | Evidence::MassAssignmentProof { .. }
-        )
-    {
-        Severity::High
+    if confidence == Confidence::Potential {
+        match evidence {
+            Evidence::SensitiveDataExposure { url, data_type }
+                if data_type == "high_entropy_secret" && is_static_js_bundle(url) =>
+            {
+                Severity::Medium
+            }
+            Evidence::SensitiveDataExposure { .. } | Evidence::MassAssignmentProof { .. } => {
+                Severity::High
+            }
+            _ => severity_of(evidence),
+        }
     } else {
         severity_of(evidence)
     }
@@ -631,6 +646,35 @@ mod tests {
         for (evidence, expected) in &variants {
             assert_eq!(severity_of(evidence), *expected, "{evidence:?}");
         }
+    }
+
+    #[test]
+    fn high_entropy_secret_in_static_js_bundle_is_medium_when_potential() {
+        let js_bundle = Evidence::SensitiveDataExposure {
+            url: "https://duck-store.escape.tech/assets/index.DZzlopOt.js".into(),
+            data_type: "high_entropy_secret".into(),
+        };
+        let api_resp = Evidence::SensitiveDataExposure {
+            url: "https://duck-store.escape.tech/api/v1/config".into(),
+            data_type: "high_entropy_secret".into(),
+        };
+        let stripe = Evidence::SensitiveDataExposure {
+            url: "https://duck-store.escape.tech/assets/index.DZzlopOt.js".into(),
+            data_type: "stripe_secret_key".into(),
+        };
+        assert_eq!(
+            severity_for(&js_bundle, Confidence::Potential),
+            Severity::Medium
+        );
+        assert_eq!(
+            severity_for(&api_resp, Confidence::Potential),
+            Severity::High
+        );
+        assert_eq!(severity_for(&stripe, Confidence::Potential), Severity::High);
+        assert_eq!(
+            severity_for(&js_bundle, Confidence::Confirmed),
+            Severity::Critical
+        );
     }
 
     #[test]

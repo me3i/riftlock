@@ -76,10 +76,9 @@ impl NextJsScanner {
             Err(e) => return Err(e),
         };
         let guest_status = resp.status().as_u16();
-        let html = match riftlock_core::body::text_limited_result(resp).await {
+        let html = match riftlock_core::body::text_limited_result_logged(resp).await {
             Ok(html) => html,
-            Err(error) => {
-                riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+            Err(_) => {
                 self.coverage
                     .endpoint_at(url.as_str(), EndpointOutcome::Failed);
                 String::new()
@@ -92,10 +91,9 @@ impl NextJsScanner {
                 continue;
             }
             if let Ok(resp) = client.get(bundle.clone()).send().await {
-                let text = match riftlock_core::body::text_limited_result(resp).await {
+                let text = match riftlock_core::body::text_limited_result_logged(resp).await {
                     Ok(text) => text,
-                    Err(error) => {
-                        riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+                    Err(_) => {
                         self.coverage
                             .endpoint_at(bundle.as_str(), EndpointOutcome::Failed);
                         String::new()

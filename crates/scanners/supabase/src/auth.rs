@@ -49,10 +49,9 @@ pub async fn probe_signup(
         .send()
         .await?;
     let status = resp.status().as_u16();
-    let body = match riftlock_core::body::text_limited_result(resp).await {
+    let body = match riftlock_core::body::text_limited_result_logged(resp).await {
         Ok(body) => body,
-        Err(error) => {
-            riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+        Err(_) => {
             coverage.endpoint_at(&url_key, EndpointOutcome::Failed);
             String::new()
         }
@@ -87,10 +86,9 @@ pub async fn probe_weak_login(
         if resp.status().as_u16() != 200 {
             continue;
         }
-        let body = match riftlock_core::body::text_limited_result(resp).await {
+        let body = match riftlock_core::body::text_limited_result_logged(resp).await {
             Ok(body) => body,
-            Err(error) => {
-                riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+            Err(_) => {
                 coverage.endpoint_at(url.as_str(), EndpointOutcome::Failed);
                 String::new()
             }

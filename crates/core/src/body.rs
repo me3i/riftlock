@@ -44,15 +44,64 @@ pub async fn text_limited_result(mut resp: reqwest::Response) -> Result<String, 
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Read a size-capped response body, logging a specific reason on failure.
-pub async fn text_limited(resp: reqwest::Response) -> String {
+fn is_binary_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("image/")
+        || mime.starts_with("font/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || matches!(
+            mime.as_str(),
+            "application/octet-stream" | "application/wasm" | "application/pdf"
+        )
+}
+
+/// Read a size-capped response body, skipping binary content types intentionally
+/// (logged at `info:`) and attaching URL/status/content-type/content-encoding
+/// context when logging a decode or transport failure.
+///
+/// # Errors
+/// Returns [`BodyReadError`] when the body exceeds the cap or fails to decode/read.
+pub async fn text_limited_result_logged(resp: reqwest::Response) -> Result<String, BodyReadError> {
+    let url = resp.url().to_string();
+    let status = resp.status().as_u16();
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_owned();
+    let ce = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("none")
+        .to_owned();
+    if is_binary_content_type(&ct) {
+        crate::logger::line(&format!(
+            "info: skipping binary response body (url={url} status={status} content-type={ct})"
+        ));
+        return Ok(String::new());
+    }
     match text_limited_result(resp).await {
-        Ok(text) => text,
+        Ok(text) => Ok(text),
         Err(error) => {
-            crate::logger::line(&format!("warning: {error}; body skipped"));
-            String::new()
+            crate::logger::line(&format!(
+                "warning: {error} (url={url} status={status} content-type={ct} content-encoding={ce}); body skipped"
+            ));
+            Err(error)
         }
     }
+}
+
+/// Read a size-capped response body, logging a specific reason on failure.
+pub async fn text_limited(resp: reqwest::Response) -> String {
+    text_limited_result_logged(resp).await.unwrap_or_default()
 }
 
 /// Body markers of a WAF interstitial (challenge page, block page) — a page
@@ -96,6 +145,25 @@ mod tests {
             text_limited_result(resp).await.expect("body"),
             "hello world"
         );
+    }
+
+    #[tokio::test]
+    async fn binary_content_type_is_skipped_intentionally() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+            )
+            .mount(&server)
+            .await;
+        let resp = reqwest::Client::new()
+            .get(server.uri())
+            .send()
+            .await
+            .expect("response");
+        assert_eq!(text_limited(resp).await, "");
     }
 
     #[tokio::test]

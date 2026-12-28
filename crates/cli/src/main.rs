@@ -435,12 +435,30 @@ fn engine_deadline(started: std::time::Instant, depth: Depth) -> std::time::Inst
 /// Endpoint inventory an engine will probe, for its start line. Engines that
 /// target a single origin (or keep no probe inventory) report the matching
 /// small count rather than the run-wide discovered total.
+fn engine_skip_reason(id: &str, endpoints: &[String], depth: Depth, passive: bool) -> String {
+    if passive {
+        return "skipped in passive mode (would run in read or godmode)".to_owned();
+    }
+    if endpoints.is_empty() {
+        return "no endpoints discovered at all".to_owned();
+    }
+    match id {
+        "GraphQL" if depth == Depth::Read => {
+            "no endpoints matching 'graphql' in read mode (try godmode)".to_owned()
+        }
+        "GraphQL" => "no endpoints matching 'graphql'".to_owned(),
+        "Path" => "no path-param endpoints to probe".to_owned(),
+        "MassAssignment" => "no POST/PUT/PATCH endpoints to probe".to_owned(),
+        _ => format!("no endpoints matching {id} filter"),
+    }
+}
+
 fn engine_planned_endpoints(id: &str, endpoints: &[String]) -> usize {
     let containing = |needle: &str| endpoints.iter().filter(|e| e.contains(needle)).count();
     match id {
         "Generic" | "Misconfig" => endpoints.len() + 1,
-        "SPA" | "Auth" | "SSRF" | "Race" | "SignedUrl" | "Prototype" | "SSE" | "ClientSide"
-        | "LLM" => endpoints.len(),
+        "SPA" | "Auth" | "SSRF" | "Race" | "SignedUrl" | "Prototype" | "MassAssignment"
+        | "SSE" | "ClientSide" | "LLM" => endpoints.len(),
         "GraphQL" => containing("graphql"),
         "Path" => containing("admin"),
         "Supabase" | "Appwrite" | "Next.js" | "Clerk" | "OAuth" | "gRPC" | "OpenAPI" | "Source"
@@ -1372,8 +1390,40 @@ async fn run_scanners(
                                 "{}",
                                 ui::lifecycle::outcome_line(
                                     $name,
+                                    &EngineOutcome::Skipped(engine_skip_reason(
+                                        $name, &endpoints, depth, passive
+                                    ))
+                                )
+                            );
+                        }
+                    } else if $name == "MassAssignment" && guard.is_read_only() {
+                        coverage.endpoint_skipped_at(
+                            parsed.as_str(),
+                            riftlock_core::SkipReason::ReadOnly,
+                        );
+                        if lifecycle {
+                            riftlock_core::logln!(
+                                "{}",
+                                ui::lifecycle::outcome_line(
+                                    $name,
                                     &EngineOutcome::Skipped(
-                                        "not applicable: no endpoints to probe".to_owned()
+                                        "skipped in read-only mode (write probes require godmode + --lab)".to_owned()
+                                    )
+                                )
+                            );
+                        }
+                    } else if $name == "MassAssignment" && lab_guard.is_none() {
+                        coverage.endpoint_skipped_at(
+                            parsed.as_str(),
+                            riftlock_core::SkipReason::NoLabGuard,
+                        );
+                        if lifecycle {
+                            riftlock_core::logln!(
+                                "{}",
+                                ui::lifecycle::outcome_line(
+                                    $name,
+                                    &EngineOutcome::Skipped(
+                                        "no lab authorization (--lab scope file required for write probes)".to_owned()
                                     )
                                 )
                             );
@@ -4560,6 +4610,41 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(10),
             "20 requests took {elapsed:?}; limiter stalled"
+        );
+    }
+
+    #[test]
+    fn mass_assignment_is_planned_for_discovered_endpoints() {
+        let eps = vec![
+            "/api/v1/users/update".to_owned(),
+            "/login".to_owned(),
+            "/catalog/product/stock".to_owned(),
+        ];
+        assert_eq!(engine_planned_endpoints("MassAssignment", &eps), eps.len());
+    }
+
+    #[test]
+    fn skip_reasons_distinguish_filter_empty_and_depth() {
+        let eps = vec!["/".to_owned(), "/about".to_owned()];
+        assert_eq!(
+            engine_skip_reason("GraphQL", &eps, Depth::Read, false),
+            "no endpoints matching 'graphql' in read mode (try godmode)"
+        );
+        assert_eq!(
+            engine_skip_reason("GraphQL", &eps, Depth::Godmode, false),
+            "no endpoints matching 'graphql'"
+        );
+        assert_eq!(
+            engine_skip_reason("Path", &eps, Depth::Read, false),
+            "no path-param endpoints to probe"
+        );
+        assert_eq!(
+            engine_skip_reason("MassAssignment", &[], Depth::Godmode, false),
+            "no endpoints discovered at all"
+        );
+        assert_eq!(
+            engine_skip_reason("MassAssignment", &eps, Depth::Read, true),
+            "skipped in passive mode (would run in read or godmode)"
         );
     }
 }

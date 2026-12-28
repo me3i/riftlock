@@ -316,10 +316,9 @@ pub async fn fingerprint_url(
     } else {
         let response = client.get(url.clone()).send().await?;
         let headers = header_pairs(&response);
-        match riftlock_core::body::text_limited_result(response).await {
+        match riftlock_core::body::text_limited_result_logged(response).await {
             Ok(body) => cache.insert(url.clone(), body, headers).body.clone(),
-            Err(error) => {
-                riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+            Err(_) => {
                 coverage.endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
                 String::new()
             }
@@ -340,10 +339,9 @@ pub async fn fingerprint_url(
             .and_then(|r| Ok(r.error_for_status()?))
         {
             let headers = header_pairs(&resp);
-            match riftlock_core::body::text_limited_result(resp).await {
+            match riftlock_core::body::text_limited_result_logged(resp).await {
                 Ok(text) => cache.insert(bundle.clone(), text, headers).body.clone(),
-                Err(error) => {
-                    riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+                Err(_) => {
                     coverage.endpoint_at(bundle.as_str(), riftlock_core::EndpointOutcome::Failed);
                     String::new()
                 }
@@ -375,13 +373,12 @@ pub async fn tech_url(
     } else {
         let resp = client.get(url.clone()).send().await?;
         let headers = header_pairs(&resp);
-        match riftlock_core::body::text_limited_result(resp).await {
+        match riftlock_core::body::text_limited_result_logged(resp).await {
             Ok(body) => {
                 cache.insert(url.clone(), body.clone(), headers.clone());
                 (headers, body)
             }
-            Err(error) => {
-                riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+            Err(_) => {
                 coverage.endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
                 (headers, String::new())
             }
@@ -399,13 +396,12 @@ pub async fn tech_url(
             .and_then(|r| Ok(r.error_for_status()?))
         {
             let headers = header_pairs(&resp);
-            match riftlock_core::body::text_limited_result(resp).await {
+            match riftlock_core::body::text_limited_result_logged(resp).await {
                 Ok(body) => {
                     cache.insert(bundle.clone(), body.clone(), headers.clone());
                     (headers, body)
                 }
-                Err(error) => {
-                    riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+                Err(_) => {
                     coverage.endpoint_at(bundle.as_str(), riftlock_core::EndpointOutcome::Failed);
                     (headers, String::new())
                 }

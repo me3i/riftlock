@@ -76,11 +76,24 @@ or read-back request:
   `GenericEvent::EndpointSkipped { endpoint, reason }` and rendered as
   `({reason})` in the untested-surface report section. Use the
   existing `SkipReason` variants (`NoSession`, `ReadOnly`,
-  `OutOfScope`, `HostGated`, `NonHttp`, `Duplicate`, `Other`); adding
-  a new variant is a policy decision under "When a decision isn't
-  covered" below. A URL that is skipped and later upgraded to Tested
-  clears its `skip_reason` (`Inner::endpoint_at` removes it when
-  `final_outcome != Skipped`); do not rely on manual cleanup.
+  `NoLabGuard`, `OutOfScope`, `HostGated`, `NonHttp`, `Duplicate`,
+  `Other`); adding a new variant is a policy decision under "When a
+  decision isn't covered" below. A URL that is skipped and later
+  upgraded to Tested clears its `skip_reason` (`Inner::endpoint_at`
+  removes it when `final_outcome != Skipped`); do not rely on manual
+  cleanup.
+- **Known limitation (`MassAssignment`):** `MassAssignmentScanner`
+  requires method metadata (`POST`/`PUT`/`PATCH`) in `endpoint_methods`
+  when method inventory is present. Sites without OpenAPI or discovered
+  form-POST metadata (where all crawled links are tagged `GET`) have an
+  empty candidate set and skip with `SkipReason::Other`.
+- **Known limitation (`SSRF` XML-POST):** `SsrfScanner`'s
+  `probe_xml_post` path shares the same `endpoint_methods` dependency
+  — it runs only when discovery provides explicit `POST` method
+  metadata (e.g., from OpenAPI) and is verified only against a local
+  mock (`scan_proves_xml_post_ssrf`). It never runs in read-only mode
+  and does not guess `POST` methods on sites whose crawled links are
+  tagged `GET`.
 
 **Verification rule, before calling a scanner done:** write a test
 asserting that `findings.len() > 0` implies `checks_attempted >= 1`

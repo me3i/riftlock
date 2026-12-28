@@ -57,10 +57,9 @@ impl ClerkScanner {
     ) -> Result<FetchOutcome, ScanError> {
         guard.check(url)?;
         let html = match client.get(url.clone()).send().await {
-            Ok(r) => match riftlock_core::body::text_limited_result(r).await {
+            Ok(r) => match riftlock_core::body::text_limited_result_logged(r).await {
                 Ok(html) => html,
-                Err(error) => {
-                    riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+                Err(_) => {
                     self.coverage
                         .endpoint_at(url.as_str(), EndpointOutcome::Failed);
                     String::new()
@@ -87,10 +86,9 @@ impl ClerkScanner {
                 continue;
             }
             if let Ok(resp) = client.get(bundle.clone()).send().await {
-                let text = match riftlock_core::body::text_limited_result(resp).await {
+                let text = match riftlock_core::body::text_limited_result_logged(resp).await {
                     Ok(text) => text,
-                    Err(error) => {
-                        riftlock_core::logger::line(&format!("warning: {error}; body skipped"));
+                    Err(_) => {
                         self.coverage
                             .endpoint_at(bundle.as_str(), EndpointOutcome::Failed);
                         String::new()
