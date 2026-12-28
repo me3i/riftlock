@@ -424,7 +424,11 @@ impl SupabaseScanner {
             }
         }
         match ProofGate::admit_with_verifier(evidence, default_verifier().as_ref(), &claim) {
-            Ok(finding) => Ok(Some(finding)),
+            Ok(finding) => {
+                self.coverage.check_attempted();
+                self.coverage.check_completed();
+                Ok(Some(finding))
+            }
             Err(riftlock_core::ProofError::Heuristic) => {
                 self.coverage.check_attempted();
                 self.coverage.check_inconclusive();
@@ -447,6 +451,8 @@ impl SupabaseScanner {
         let mut acquired = None;
         let (status, token) = auth::probe_signup(client, url, &self.coverage).await?;
         if status == 200 && token.is_some() {
+            self.coverage.check_attempted();
+            self.coverage.check_completed();
             findings.push(ProofGate::admit(Evidence::AuthBypass {
                 endpoint: format!("{url}auth/v1/signup"),
                 method: "POST".to_owned(),
@@ -454,6 +460,8 @@ impl SupabaseScanner {
             acquired = token;
         }
         if let Some(token) = auth::probe_weak_login(client, url, &self.coverage).await? {
+            self.coverage.check_attempted();
+            self.coverage.check_completed();
             findings.push(ProofGate::admit(Evidence::AuthBypass {
                 endpoint: format!("{url}auth/v1/token"),
                 method: "POST".to_owned(),
@@ -510,14 +518,17 @@ impl SupabaseScanner {
             })?;
         fps.into_iter()
             .map(|fp| {
-                ProofGate::admit(Evidence::LeakedSecret {
+                let finding = ProofGate::admit(Evidence::LeakedSecret {
                     key_type: fp.key_type,
                     location: fp.location,
                     masked: fp.masked,
                     full: fp.full,
-                })
+                })?;
+                self.coverage.check_attempted();
+                self.coverage.check_completed();
+                Ok(finding)
             })
-            .collect::<Result<Vec<Finding>, _>>()
+            .collect::<Result<Vec<Finding>, riftlock_core::ProofError>>()
             .map_err(ScanError::from)
     }
 }
@@ -862,6 +873,8 @@ impl Scanner for SupabaseScanner {
                     continue;
                 };
                 if status == 200 {
+                    self.coverage.check_attempted();
+                    self.coverage.check_completed();
                     findings.push(ProofGate::admit(Evidence::StorageLeak {
                         bucket: bucket.clone(),
                         object_sample: object_sample(&body),
@@ -882,6 +895,8 @@ impl Scanner for SupabaseScanner {
                     continue;
                 };
                 if status == 200 {
+                    self.coverage.check_attempted();
+                    self.coverage.check_completed();
                     findings.push(ProofGate::admit(Evidence::FunctionExposed {
                         endpoint: format!("{url}rest/v1/rpc/{function}"),
                         response_shape: response_shape(&body),
@@ -898,6 +913,8 @@ impl Scanner for SupabaseScanner {
             if let (Some(table), Some(wkey)) = (first_readable.as_deref(), write_key) {
                 if let Some(probe) = TableProbe::new(table) {
                     let evidence = write::probe_insert(client, url, wkey, &probe, lab).await?;
+                    self.coverage.check_attempted();
+                    self.coverage.check_completed();
                     findings.push(ProofGate::admit_lab(evidence, lab)?);
                 }
             }
@@ -909,6 +926,8 @@ impl Scanner for SupabaseScanner {
                 .or(self.keys.high.as_deref())
             {
                 if let Some(forged) = escalate::probe_jwt_escalation(client, url, token).await? {
+                    self.coverage.check_attempted();
+                    self.coverage.check_completed();
                     findings.push(ProofGate::admit_lab(
                         Evidence::PrivilegeEscalation {
                             from_role: "anon".to_owned(),
@@ -927,6 +946,8 @@ impl Scanner for SupabaseScanner {
                 let key = self.keys.high.as_deref().or(user_token.as_deref());
                 if let Some(key) = key {
                     if logic::probe_race_condition(client, url, key, &endpoint).await? {
+                        self.coverage.check_attempted();
+                        self.coverage.check_completed();
                         findings.push(ProofGate::admit_lab(
                             Evidence::BusinessLogicBypass {
                                 endpoint: endpoint.clone(),
@@ -936,6 +957,8 @@ impl Scanner for SupabaseScanner {
                         )?);
                     }
                     if logic::probe_price_manipulation(client, url, key, &endpoint).await? {
+                        self.coverage.check_attempted();
+                        self.coverage.check_completed();
                         findings.push(ProofGate::admit_lab(
                             Evidence::BusinessLogicBypass {
                                 endpoint: endpoint.clone(),
@@ -1146,13 +1169,39 @@ mod tests {
         let (scanner, findings) = scan_users_response(206, r#"[{"id":1}]"#).await;
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].confidence(), riftlock_core::Confidence::High);
-        assert_eq!(
-            scanner
-                .coverage
-                .snapshot(0)
-                .vulnerability_checks_inconclusive,
-            0
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
         );
+        assert_eq!(snap.vulnerability_checks_inconclusive, 0);
+        assert!(snap.check_accounting_invariant());
+    }
+
+    #[tokio::test]
+    async fn passive_leaked_secret_registers_check() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
+                r#"<script>const k = "sb_secret_AbCdEfGhIjKlMnOpQrStUvWxYz123456";</script>"#,
+            ))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&server.uri()).expect("url");
+        let guard = ScopeGuard::new_lab(&[server.uri().as_str()]).expect("guard");
+        let scanner = SupabaseScanner::default();
+        let findings = scanner
+            .scan(&base, &Client::new_lab(), &guard, true)
+            .await
+            .expect("passive scan");
+        assert!(!findings.is_empty(), "expected passive LeakedSecret finding");
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "passive findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
     }
 
     #[tokio::test]

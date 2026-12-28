@@ -70,7 +70,12 @@ impl InfraScanner {
     ) {
         let (outcome, state) = match result {
             Ok(Fetched::Body(_)) => (EndpointOutcome::Tested, CheckState::Completed),
-            Ok(Fetched::Miss) => (EndpointOutcome::Skipped, CheckState::Completed),
+            Ok(Fetched::Miss) => {
+                self.coverage
+                    .endpoint_skipped_at(target.as_str(), riftlock_core::SkipReason::Other);
+                let _ = check.finish(CheckState::Completed);
+                return;
+            }
             Ok(Fetched::Unreadable) => (EndpointOutcome::Failed, CheckState::Inconclusive),
             Err(error) => (riftlock_core::scan_error_outcome(error), CheckState::Failed),
         };
@@ -360,9 +365,22 @@ mod tests {
     async fn robots_txt_with_disallow_is_reported() {
         let (server, guard, client) = scoped_server().await;
         mount_get(&server, "/robots.txt", "User-agent: *\nDisallow: /admin\n").await;
-        let findings = scan_one(&server, &guard, &client).await;
+        let url = url::Url::parse(server.uri().as_str()).expect("url");
+        let scanner = InfraScanner::default();
+        let findings = findings_of(
+            scanner
+                .scan(&url, &client, &guard, false)
+                .await
+                .expect("scan"),
+        );
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].1, "robots_discloses_paths");
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
     }
 
     #[tokio::test]

@@ -260,6 +260,12 @@ mod tests {
             .await
             .expect("scan");
         assert_eq!(findings.len(), 1);
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
         assert!(matches!(
             findings[0].evidence(),
             Evidence::GraphQLBatching { endpoint }

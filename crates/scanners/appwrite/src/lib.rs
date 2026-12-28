@@ -227,6 +227,8 @@ mod tests {
             .scan(&base, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        // This fixture does not trigger the finding path, so the assertion verifies
+        // check registration rather than the `findings > 0 => checks >= 1` implication.
         assert!(findings.is_empty());
         let snap = scanner.coverage.snapshot(0);
         assert_eq!(snap.vulnerability_checks_attempted, 1);

@@ -83,8 +83,7 @@ impl Scanner for CacheScanner {
         for path in PROTECTED_PATHS {
             let probe = url.join(path).map_err(|_| ScanError::InvalidUrl)?;
             if guard.check(&probe).is_err() {
-                self.coverage
-                    .endpoint_at(probe.as_str(), EndpointOutcome::Skipped);
+                self.coverage.out_of_scope_endpoint_at(probe.as_str());
                 continue;
             }
             let auth_check = self.coverage.begin_check();
@@ -252,6 +251,12 @@ mod tests {
             .await
             .expect("scan");
         assert_eq!(findings.len(), 1);
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
         assert!(matches!(
             findings[0].evidence(),
             Evidence::CacheDeception { endpoint }

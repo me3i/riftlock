@@ -424,6 +424,8 @@ mod tests {
         let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        // This fixture does not trigger the finding path, so the assertion verifies
+        // check registration rather than the `findings > 0 => checks >= 1` implication.
         assert!(findings.is_empty());
         let snapshot = coverage.snapshot(1);
         assert_eq!(snapshot.endpoints_failed, 1);
@@ -443,6 +445,8 @@ mod tests {
         let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        // This fixture does not trigger the finding path, so the assertion verifies
+        // check registration rather than the `findings > 0 => checks >= 1` implication.
         assert!(findings.is_empty());
         let snapshot = coverage.snapshot(1);
         assert_eq!(snapshot.endpoints_failed, 1);

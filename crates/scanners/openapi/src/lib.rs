@@ -121,9 +121,7 @@ async fn verify_read(
     guard: &ScopeGuard,
 ) -> Result<Probe<VerifiedRead>, ScanError> {
     guard.check(endpoint)?;
-    let Ok(resp) = client.get(endpoint.clone()).send().await else {
-        return Ok(Probe::Absent);
-    };
+    let resp = client.get(endpoint.clone()).send().await?;
     let status = resp.status().as_u16();
     if status != 200 && status != 206 {
         return Ok(Probe::Absent);
@@ -263,7 +261,14 @@ impl OpenApiScanner {
         let check = self.coverage.begin_check();
         let response = verify_read(endpoint, client, guard).await;
         let (result, state) = match response {
-            Err(error) => (Err(error), CheckState::Failed),
+            Err(error) => {
+                let state = if error.is_timeout() {
+                    CheckState::TimedOut
+                } else {
+                    CheckState::Failed
+                };
+                (Err(error), state)
+            }
             Ok(Probe::Absent) => (Ok(None), CheckState::Completed),
             Ok(Probe::Unreadable) => {
                 // Unread evidence is not a checked negative and never a finding.
@@ -587,5 +592,26 @@ mod tests {
         assert_eq!(snap.vulnerability_checks_inconclusive, 1);
         assert!(snap.check_accounting_invariant());
         assert!(scanner.coverage.finalize().reconciles());
+    }
+
+    #[tokio::test]
+    async fn verify_read_transport_error_finishes_check_as_failed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let dead = Url::parse(&format!("http://{addr}/users")).expect("url");
+        let guard = ScopeGuard::new_lab(&[dead.as_str()]).expect("guard");
+        let scanner = OpenApiScanner {
+            force_run: true,
+            coverage: Coverage::default(),
+        };
+        let err = scanner.verify_checked(&dead, &Client::new_lab(), &guard).await;
+        assert!(err.is_err(), "transport error must propagate");
+        let snap = scanner.coverage.snapshot(0);
+        assert_eq!(snap.vulnerability_checks_attempted, 1);
+        assert_eq!(snap.vulnerability_checks_completed, 0);
+        assert!(snap.check_accounting_invariant());
     }
 }

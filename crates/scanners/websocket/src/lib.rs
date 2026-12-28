@@ -363,7 +363,7 @@ impl Scanner for WebSocketScanner {
                 let _ = check.finish(riftlock_core::CheckState::Completed);
             } else {
                 self.coverage
-                    .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Skipped);
+                    .endpoint_skipped_at(url.as_str(), riftlock_core::SkipReason::Other);
                 let _ = check.finish(riftlock_core::CheckState::Completed);
             }
             all_findings.extend(findings);

@@ -241,8 +241,10 @@ impl Scanner for SsrfScanner {
                     Ok(Some(control)) => control,
                     Ok(None) | Err(_) => {
                         riftlock_core::logln!("[-] SSRF skipped: control probe unreachable");
-                        self.coverage
-                            .endpoint_at(target.as_str(), riftlock_core::EndpointOutcome::Skipped);
+                        self.coverage.endpoint_skipped_at(
+                            target.as_str(),
+                            riftlock_core::SkipReason::Other,
+                        );
                         let _ = check.finish(riftlock_core::CheckState::Inconclusive);
                         return Ok(Vec::new());
                     }
@@ -312,9 +314,9 @@ impl Scanner for SsrfScanner {
                     match SsrfScanner::probe_xml_post(client, &target, CONTROL_URL).await {
                         Ok(Some(control)) => control,
                         Ok(None) | Err(_) => {
-                            self.coverage.endpoint_at(
+                            self.coverage.endpoint_skipped_at(
                                 target.as_str(),
-                                riftlock_core::EndpointOutcome::Skipped,
+                                riftlock_core::SkipReason::Other,
                             );
                             let _ = check.finish(riftlock_core::CheckState::Inconclusive);
                             continue;

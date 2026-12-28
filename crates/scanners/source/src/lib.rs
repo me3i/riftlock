@@ -244,8 +244,7 @@ impl SourceScanner {
                 continue;
             }
             if guard.check(&bundle).is_err() || guard.check(&map_url).is_err() {
-                self.coverage
-                    .endpoint_at(bundle.as_str(), EndpointOutcome::Skipped);
+                self.coverage.out_of_scope_endpoint_at(bundle.as_str());
                 continue;
             }
             match self

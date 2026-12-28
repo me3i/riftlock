@@ -123,8 +123,7 @@ impl Scanner for PrototypeScanner {
         for path in profile_endpoints(&self.endpoints) {
             let profile = url.join(&path).map_err(|_| ScanError::InvalidUrl)?;
             if guard.check(&profile).is_err() {
-                self.coverage
-                    .endpoint_at(profile.as_str(), riftlock_core::EndpointOutcome::Skipped);
+                self.coverage.out_of_scope_endpoint_at(profile.as_str());
                 continue;
             }
             let profile_key = profile.as_str().to_owned();
@@ -196,36 +195,70 @@ impl Scanner for PrototypeScanner {
                 if guard.check(&target).is_err() {
                     break;
                 }
+                let check = self.coverage.begin_check();
                 let response = if post_supported {
-                    let Some(resp) = send(client.post(target.clone()).body(*payload)).await? else {
-                        self.coverage
-                            .endpoint_at(target.as_str(), riftlock_core::EndpointOutcome::TimedOut);
-                        let check = self.coverage.begin_check();
-                        let _ = check.finish(riftlock_core::CheckState::TimedOut);
-                        return Ok(findings);
+                    let resp = match send(client.post(target.clone()).body(*payload)).await {
+                        Ok(Some(resp)) => resp,
+                        Ok(None) => {
+                            self.coverage.endpoint_at(
+                                target.as_str(),
+                                riftlock_core::EndpointOutcome::TimedOut,
+                            );
+                            let _ = check.finish(riftlock_core::CheckState::TimedOut);
+                            return Ok(findings);
+                        }
+                        Err(err) => {
+                            self.coverage.endpoint_at(
+                                target.as_str(),
+                                riftlock_core::scan_error_outcome(&err),
+                            );
+                            let _ = check.finish(riftlock_core::CheckState::Failed);
+                            return Err(err);
+                        }
                     };
                     if resp.status().as_u16() == 405 && patch_supported {
                         // Legacy path-only mode keeps the old 405-to-PATCH fallback;
                         // method-aware mode only uses PATCH when discovery observed it.
-                        send(client.patch(target.clone()).body(*payload)).await?
+                        match send(client.patch(target.clone()).body(*payload)).await {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                self.coverage.endpoint_at(
+                                    target.as_str(),
+                                    riftlock_core::scan_error_outcome(&err),
+                                );
+                                let _ = check.finish(riftlock_core::CheckState::Failed);
+                                return Err(err);
+                            }
+                        }
                     } else {
                         Some(resp)
                     }
                 } else if patch_supported {
-                    send(client.patch(target.clone()).body(*payload)).await?
+                    match send(client.patch(target.clone()).body(*payload)).await {
+                        Ok(opt) => opt,
+                        Err(err) => {
+                            self.coverage.endpoint_at(
+                                target.as_str(),
+                                riftlock_core::scan_error_outcome(&err),
+                            );
+                            let _ = check.finish(riftlock_core::CheckState::Failed);
+                            return Err(err);
+                        }
+                    }
                 } else {
+                    let _ = check.finish(riftlock_core::CheckState::Completed);
                     continue;
                 };
                 let Some(resp) = response else {
                     self.coverage
                         .endpoint_at(target.as_str(), riftlock_core::EndpointOutcome::TimedOut);
-                    let check = self.coverage.begin_check();
                     let _ = check.finish(riftlock_core::CheckState::TimedOut);
                     return Ok(findings);
                 };
                 let status = resp.status().as_u16();
                 if !(200..300).contains(&status) {
                     // Injection refused: checked negative for this payload.
+                    let _ = check.finish(riftlock_core::CheckState::Completed);
                     continue;
                 }
                 // Re-read every profile endpoint; pollution can surface on
@@ -233,8 +266,7 @@ impl Scanner for PrototypeScanner {
                 for path in profile_endpoints(&self.endpoints) {
                     let profile = url.join(&path).map_err(|_| ScanError::InvalidUrl)?;
                     if guard.check(&profile).is_err() {
-                        self.coverage
-                            .endpoint_at(profile.as_str(), riftlock_core::EndpointOutcome::Skipped);
+                        self.coverage.out_of_scope_endpoint_at(profile.as_str());
                         continue;
                     }
                     let profile_key = profile.as_str().to_owned();
@@ -256,12 +288,12 @@ impl Scanner for PrototypeScanner {
                                 &profile_key,
                                 riftlock_core::EndpointOutcome::TimedOut,
                             );
-                            let check = self.coverage.begin_check();
                             let _ = check.finish(riftlock_core::CheckState::TimedOut);
                             return Ok(findings);
                         }
                         Err(error) if error.transport_category().is_some() => {
                             self.coverage.unreadable_endpoint_at(&profile_key);
+                            let _ = check.finish(riftlock_core::CheckState::Failed);
                             return Ok(findings);
                         }
                         _ => continue,
@@ -270,6 +302,7 @@ impl Scanner for PrototypeScanner {
                         .map(|v| is_elevated(&v))
                         .unwrap_or(false);
                     if elevated && !baseline_elevated {
+                        let _ = check.finish(riftlock_core::CheckState::Completed);
                         findings.push(ProofGate::admit(Evidence::PrototypePollution {
                             endpoint: target.to_string(),
                             payload: (*payload).to_owned(),
@@ -278,6 +311,7 @@ impl Scanner for PrototypeScanner {
                         return Ok(findings);
                     }
                 }
+                let _ = check.finish(riftlock_core::CheckState::Completed);
             }
         }
         Ok(findings)
@@ -366,6 +400,12 @@ mod tests {
             .await
             .expect("scan");
         assert_eq!(findings.len(), 1);
+        let snap = scanner.coverage.snapshot(1);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
         assert!(matches!(
             findings[0].evidence(),
             Evidence::PrototypePollution { endpoint, payload }

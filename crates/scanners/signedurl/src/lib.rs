@@ -127,8 +127,7 @@ impl Scanner for SignedUrlScanner {
         for path in candidates(&self.endpoints) {
             let sign_url = url.join(&path).map_err(|_| ScanError::InvalidUrl)?;
             if guard.check(&sign_url).is_err() {
-                self.coverage
-                    .endpoint_at(sign_url.as_str(), EndpointOutcome::Skipped);
+                self.coverage.out_of_scope_endpoint_at(sign_url.as_str());
                 continue;
             }
             let sign_check = self.coverage.begin_check();
@@ -191,8 +190,7 @@ impl Scanner for SignedUrlScanner {
             for modified in bypass_variants(signed.as_str(), FOREIGN_OBJECT) {
                 let target = Url::parse(&modified).map_err(|_| ScanError::InvalidUrl)?;
                 if guard.check(&target).is_err() {
-                    self.coverage
-                        .endpoint_at(target.as_str(), EndpointOutcome::Skipped);
+                    self.coverage.out_of_scope_endpoint_at(target.as_str());
                     continue;
                 }
                 let object_check = self.coverage.begin_check();
@@ -225,14 +223,13 @@ impl Scanner for SignedUrlScanner {
                         continue;
                     }
                 };
-                self.coverage.endpoint_at(
-                    target.as_str(),
-                    if serves {
-                        EndpointOutcome::Tested
-                    } else {
-                        EndpointOutcome::Skipped
-                    },
-                );
+                if serves {
+                    self.coverage
+                        .endpoint_at(target.as_str(), EndpointOutcome::Tested);
+                } else {
+                    self.coverage
+                        .endpoint_skipped_at(target.as_str(), riftlock_core::SkipReason::Other);
+                }
                 let _ = object_check.finish(CheckState::Completed);
                 if serves {
                     findings.push(ProofGate::admit(Evidence::SignedUrlBypass {
@@ -322,6 +319,12 @@ mod tests {
             .await
             .expect("scan");
         assert_eq!(findings.len(), 1);
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
         assert!(matches!(
             findings[0].evidence(),
             Evidence::SignedUrlBypass { endpoint, object_id }

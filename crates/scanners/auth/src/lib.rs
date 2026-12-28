@@ -419,6 +419,8 @@ async fn probe_jwt_none(
             let _ = check.finish(CheckState::Completed);
             continue;
         }
+        let mut any_response = false;
+        let mut last_err_timeout = None;
         for bearer in [&forged, &raw] {
             let bypass = match client
                 .get(target.clone())
@@ -427,6 +429,7 @@ async fn probe_jwt_none(
                 .await
             {
                 Ok(r) => {
+                    any_response = true;
                     let status = r.status().as_u16();
                     match text_limited_result(r).await {
                         Ok(body) => (status, body),
@@ -443,7 +446,10 @@ async fn probe_jwt_none(
                         }
                     }
                 }
-                Err(_) => continue,
+                Err(error) => {
+                    last_err_timeout = Some(error.is_timeout());
+                    continue;
+                }
             };
             if (200..300).contains(&bypass.0) && looks_protected(&bypass.1) {
                 // Critical only when the target itself returns a token whose
@@ -459,6 +465,16 @@ async fn probe_jwt_none(
                     issue: issue.to_owned(),
                 })?);
                 break;
+            }
+        }
+        if !any_response {
+            if let Some(timed_out) = last_err_timeout {
+                let _ = check.finish(if timed_out {
+                    CheckState::TimedOut
+                } else {
+                    CheckState::Failed
+                });
+                continue;
             }
         }
         let _ = check.finish(CheckState::Completed);
@@ -918,8 +934,30 @@ mod tests {
     async fn alg_none_forgery_is_proven_with_baseline() {
         let (server, base, guard) = start_site().await;
         mount_jwt_lab(&server, false).await;
-        let findings = scan(&base, &guard, false).await.expect("scan");
+        let scanner = AuthScanner {
+            force_run: true,
+            endpoints: [
+                "/login",
+                "/auth/admin",
+                "/auth/protected",
+                "/api/v1/auth/admin/dashboard",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            coverage: Coverage::default(),
+        };
+        let findings = scanner
+            .scan(&base, &Client::new_lab(), &guard, false)
+            .await
+            .expect("scan");
         assert_eq!(findings.len(), 1);
+        let snap = scanner.coverage.snapshot(0);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "findings > 0 must imply checks_attempted >= 1"
+        );
+        assert!(snap.check_accounting_invariant());
         match findings[0].evidence() {
             Evidence::JwtVulnerability { endpoint, issue } => {
                 assert!(endpoint.ends_with("/auth/protected"), "{endpoint}");

@@ -86,8 +86,12 @@ impl SpaScanner {
         let (bundles, inline) = extract_scripts(url, &html);
 
         let mut harvest = Harvest::default();
-        for script in &inline {
-            harvest.ingest(url, script);
+        if !inline.is_empty() {
+            let check = self.coverage.begin_check();
+            for script in &inline {
+                harvest.ingest(url, script);
+            }
+            let _ = check.finish(CheckState::Completed);
         }
 
         let mut seen_bundles = HashSet::new();
@@ -445,7 +449,8 @@ mod tests {
 
         let guard = lab_guard();
         let client = client(&guard, Duration::from_secs(5));
-        let findings = scanner()
+        let scanner = scanner();
+        let findings = scanner
             .scan(&page_url(&server), &client, &guard, false)
             .await
             .expect("scan");
@@ -455,6 +460,12 @@ mod tests {
             1,
             "same sink URL, line and source is one finding"
         );
+        let snap = scanner.coverage.snapshot(1);
+        assert!(
+            snap.vulnerability_checks_attempted >= 1,
+            "inline script finding must register a check"
+        );
+        assert!(snap.check_accounting_invariant());
     }
 
     #[tokio::test]
