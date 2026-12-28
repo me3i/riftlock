@@ -4,6 +4,8 @@
   <h1>RIFTLOCK</h1>
   <p><strong>Find the gap. Prove the exposure.</strong></p>
   <p>Evidence-first security assessment for web applications and BaaS.</p>
+    <p>Just copy, paste and enter the curl command and just type riftlock and press enter..</p>
+      <p>Don't ask any questions, just do it yo.</p>
 </div>
 
 ## Install (Linux)
