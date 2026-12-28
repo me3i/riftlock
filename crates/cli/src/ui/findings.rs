@@ -62,7 +62,7 @@ fn describe_finding(finding: &Finding) -> Option<(Severity, String)> {
 }
 
 /// Message only; severity lives solely in `riftlock_core::severity_of`.
-fn describe_message(evidence: &Evidence) -> Option<String> {
+pub(crate) fn describe_message(evidence: &Evidence) -> Option<String> {
     match evidence {
         Evidence::LeakedSecret { key_type, location, .. } => Some(format!("Leaked Secret ({key_type:?}) found in {location}")),
         Evidence::UnauthenticatedRead {

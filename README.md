@@ -104,9 +104,41 @@ riftlock scan https://your-authorized-target.example
 
 ## Commands
 
-- `riftlock scan [URL]` — run selected scanners (default `--provider auto`), with configurable depth and output. URL can be omitted when `target` is set in `riftlock.toml`.
+- `riftlock scan [URL]` — run selected scanners (default `--provider auto`), with configurable depth and output. URL can be omitted when `target` is set in `riftlock.toml`. Pass `--tui` to open the live terminal UI.
+- `riftlock tui [URL]` — launch the live cyberpunk terminal UI (`ratatui`/`crossterm`). Running bare `riftlock` in an interactive terminal opens the TUI directly; non-interactive/piped runs still print the command summary.
 - `riftlock audit URL` — run all applicable scanners and write `./riftlock-report.sarif`; read depth is the default.
 - `riftlock fingerprint URL` — passively inspect the page and its bundles for Supabase key material.
+
+## Live TUI
+
+Launch the live terminal UI in any of three ways:
+
+```sh
+riftlock                                        # interactive launch bar in a TTY
+riftlock tui https://your-authorized-target.example
+riftlock scan https://your-authorized-target.example --depth read --tui
+```
+
+The TUI consumes the exact same `ScanEvent` stream as the CLI renderer and displays:
+
+- **Top HUD header** — stylized `RIFTLOCK` wordmark with `by me3i`, target, depth, live status, and severity counters
+- **Grouped provider tabs** — `[1] Findings` (default cross-cutting view sorted by severity), `[2] Auth/Session`, `[3] Injection`, `[4] Infra/Secrets`, `[5] Client-side`, `[6] Protocol`, `[7] BaaS/API`
+- **Live evidence inspector** — syntax-highlighted JSON proof for the selected finding
+- **Neon-green chrome (`#39FF14`) on dark background** — semantic colors are preserved for severities, statuses, and evidence values
+- **Godmode safety modal** — enabling `--godmode` interactively requires typing `yes` and pressing `Enter` (non-interactive invocations are still refused with exit code `3`)
+
+### TUI keybindings
+
+| Key | Action |
+|-----|--------|
+| `1`–`7` / `Tab` / `Shift+Tab` | Switch view / provider group tabs |
+| `↑` / `↓` or `j` / `k` | Select finding |
+| `J` / `K` | Scroll evidence / proof panel |
+| `f` | Cycle severity filter (`ALL`/`CRIT`/`HIGH`/`MED`/`LOW`/`INFO`) |
+| `g` | Open godmode confirmation modal |
+| `l` | Toggle live logs drawer |
+| `?` / `h` | Toggle help overlay |
+| `q` / `Ctrl+C` | Quit TUI |
 
 `--provider <name>` runs a single scanner; the default `auto` runs every applicable scanner. Names: `appwrite`, `auth`, `cache`, `clerk`, `clientside`, `firebase`, `generic`, `graphql`, `grpc`, `infra`, `llm`, `misconfig`, `nextjs`, `oauth`, `openapi`, `path`, `prototype`, `race`, `signedurl`, `smuggling`, `source`, `spa`, `sse`, `ssrf`, `supabase`, `supplychain`, `websocket`.
 

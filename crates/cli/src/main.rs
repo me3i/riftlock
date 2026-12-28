@@ -5,6 +5,7 @@
 //! Exit codes: 0 clean, 1 findings, 2 error, 3 scope violation.
 
 mod checkpoint;
+mod tui;
 mod ui;
 // The re-exports keep the presentation helpers reachable at the crate root.
 pub use ui::{brand, theme};
@@ -13,7 +14,9 @@ use checkpoint::Checkpoint;
 use clap::{builder::Styles, ColorChoice, Parser, Subcommand, ValueEnum};
 use futures_util::FutureExt;
 use riftlock_core::ScopedClient as Client;
-use riftlock_core::{Depth, Evidence, Finding, ScanError, ScopeGuard};
+use riftlock_core::{
+    Depth, Evidence, Finding, ScanError, ScanEvent, ScannerStatus, ScopeGuard,
+};
 use riftlock_scanner_appwrite::AppwriteScanner;
 use riftlock_scanner_auth::AuthScanner;
 use riftlock_scanner_clientside::ClientSideScanner;
@@ -329,6 +332,44 @@ enum Command {
         /// checkpoint marks completed are not re-run.
         #[arg(long, value_name = "SCAN_ID")]
         resume: Option<String>,
+        /// Launch the interactive live terminal UI (ratatui).
+        #[arg(long)]
+        tui: bool,
+    },
+    /// Launch the live interactive terminal UI (also opened by bare `riftlock` in a TTY).
+    Tui {
+        /// Optional target URL; when omitted, an interactive launch bar opens.
+        url: Option<String>,
+        /// Provider scanner to run (default: auto).
+        #[arg(long, default_value = "auto")]
+        provider: String,
+        /// Scan depth (`normal` passive, `read` safe active default).
+        #[arg(long, value_enum)]
+        depth: Option<DepthArg>,
+        /// Godmode preset (requires --scope-file or deliberate 'yes' modal confirmation).
+        #[arg(long)]
+        godmode: bool,
+        /// Authorization file (YAML).
+        #[arg(long, value_name = "PATH")]
+        scope_file: Option<String>,
+        /// Comma-separated authorized origins.
+        #[arg(long, default_value = "")]
+        scope: String,
+        /// Bearer token sent as the default Authorization header.
+        #[arg(long)]
+        bearer: Option<String>,
+        /// Cookie value sent as the default Cookie header.
+        #[arg(long)]
+        cookie: Option<String>,
+        /// Path to a riftlock.toml providing scan defaults.
+        #[arg(long, value_name = "PATH")]
+        config: Option<String>,
+        /// Path to a parameter wordlist file.
+        #[arg(long, value_name = "PATH")]
+        wordlist: Option<String>,
+        /// Discovery wall-clock budget in seconds (default: 300).
+        #[arg(long, value_name = "SECONDS")]
+        discovery_budget: Option<u64>,
     },
     /// One-shot audit: all scanners, read depth by default, SARIF report.
     #[command(
@@ -518,6 +559,29 @@ fn client(
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     if std::env::args_os().len() == 1 {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let cfg = load_scan_config(None).ok().flatten();
+            let depth = cfg
+                .as_ref()
+                .and_then(|c| c.depth.map(depth_from_u32))
+                .unwrap_or(Depth::Read);
+            let discovery_budget = resolve_discovery_budget(None, cfg.as_ref());
+            let code = tui::run(tui::TuiLaunchConfig {
+                url: None,
+                provider: "auto".to_owned(),
+                depth,
+                godmode: false,
+                scope_file: None,
+                scope: String::new(),
+                bearer: None,
+                cookie: None,
+                wordlist: cfg.as_ref().and_then(|c| c.wordlist.clone()),
+                discovery_budget,
+            })
+            .await;
+            return std::process::ExitCode::from(code as u8);
+        }
         print_no_args_help();
         return std::process::ExitCode::SUCCESS;
     }
@@ -615,6 +679,7 @@ async fn run(cli: Cli) -> i32 {
             discovery_budget,
             godmode,
             resume,
+            tui: use_tui,
         } => {
             let resumed = match resume.as_deref().map(checkpoint::Checkpoint::load) {
                 Some(Ok(ck)) => Some(ck),
@@ -697,6 +762,21 @@ async fn run(cli: Cli) -> i32 {
             // A budget is an operational limit, not a scan setting that
             // changes results: the CLI flag or config still applies on resume.
             let discovery_budget = resolve_discovery_budget(discovery_budget, cfg.as_ref());
+            if use_tui {
+                return tui::run(tui::TuiLaunchConfig {
+                    url: Some(url),
+                    provider,
+                    depth,
+                    godmode,
+                    scope_file,
+                    scope,
+                    bearer,
+                    cookie,
+                    wordlist,
+                    discovery_budget,
+                })
+                .await;
+            }
             scan_cmd(
                 &url,
                 ScanOptions {
@@ -724,6 +804,52 @@ async fn run(cli: Cli) -> i32 {
             scope_file,
             godmode,
         } => audit_cmd(&url, scope_file, godmode).await,
+        Command::Tui {
+            url,
+            provider,
+            depth,
+            godmode,
+            scope_file,
+            scope,
+            bearer,
+            cookie,
+            config,
+            wordlist,
+            discovery_budget,
+        } => {
+            let cfg = match load_scan_config(config.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_ERROR;
+                }
+            };
+            let resolved_depth = if godmode {
+                Depth::Godmode
+            } else {
+                depth
+                    .map(Depth::from)
+                    .or_else(|| cfg.as_ref().and_then(|c| c.depth.map(depth_from_u32)))
+                    .unwrap_or(Depth::Read)
+            };
+            let resolved_url = url.or_else(|| cfg.as_ref().and_then(|c| c.target.clone()));
+            let resolved_wordlist =
+                wordlist.or_else(|| cfg.as_ref().and_then(|c| c.wordlist.clone()));
+            let discovery_budget = resolve_discovery_budget(discovery_budget, cfg.as_ref());
+            tui::run(tui::TuiLaunchConfig {
+                url: resolved_url,
+                provider,
+                depth: resolved_depth,
+                godmode,
+                scope_file,
+                scope,
+                bearer,
+                cookie,
+                wordlist: resolved_wordlist,
+                discovery_budget,
+            })
+            .await
+        }
     }
 }
 
@@ -1100,8 +1226,159 @@ fn engine_error_counts_as_failure(error: &riftlock_core::ScanError) -> bool {
 /// scanner whose `matches()` accepts the URL, plus the source scanner).
 /// Returns merged findings, failures, discovered endpoints and spawned-engine
 /// count, or the exit code to abort with.
-#[allow(clippy::too_many_arguments)] // one scan pipeline, 12 real inputs
+/// CLI consumer for the shared `ScanEvent` stream. Converts structured scan
+/// events into the exact existing stderr lifecycle output so CLI and TUI stay
+/// driven by the same event source.
+async fn consume_cli_events(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ScanEvent>,
+    lifecycle: bool,
+) {
+    while let Some(event) = rx.recv().await {
+        match event {
+            ScanEvent::Log(line) => {
+                riftlock_core::logln!("{line}");
+            }
+            ScanEvent::DiscoveryStarted { .. } => {
+                riftlock_core::logln!(
+                    "{}",
+                    ui::theme::neon_orange("[>] Discovery started: page, bundles, crawl")
+                );
+            }
+            ScanEvent::DiscoveryFinished {
+                endpoints_discovered,
+                error: None,
+            } => {
+                riftlock_core::logln!(
+                    "{}",
+                    ui::theme::neon_orange(&format!(
+                        "[+] Discovery finished: {endpoints_discovered} endpoints"
+                    ))
+                );
+            }
+            ScanEvent::DiscoveryFinished { error: Some(_), .. }
+            | ScanEvent::EndpointDiscovered { .. } => {}
+            ScanEvent::ScannerStarted {
+                provider,
+                planned_endpoints,
+                budget_secs,
+            } => {
+                if lifecycle {
+                    riftlock_core::logln!(
+                        "{}",
+                        ui::lifecycle::started_line(
+                            &provider,
+                            Duration::from_secs(budget_secs),
+                            planned_endpoints
+                        )
+                    );
+                }
+            }
+            ScanEvent::ScannerSkipped { provider, reason } => {
+                if lifecycle {
+                    riftlock_core::logln!(
+                        "{}",
+                        ui::lifecycle::outcome_line(&provider, &EngineOutcome::Skipped(reason))
+                    );
+                }
+            }
+            ScanEvent::ScannerProgress {
+                endpoint: Some(endpoint),
+                found: true,
+                ..
+            } => {
+                let line = ui::theme::blush_pink(&format!("  [+] {endpoint}"));
+                riftlock_core::logln!("{line}");
+            }
+            ScanEvent::ScannerProgress { .. } | ScanEvent::Finding { .. } => {}
+            ScanEvent::ScannerFinished {
+                provider,
+                status,
+                elapsed_ms,
+                findings_count,
+                checks_completed,
+                checks_attempted,
+                endpoints_tested,
+                endpoints_planned,
+            } => {
+                let outcome = match status {
+                    ScannerStatus::Done => EngineOutcome::Done {
+                        elapsed: Duration::from_millis(elapsed_ms),
+                        findings: findings_count,
+                        stats: EngineStats {
+                            checks_completed,
+                            checks_attempted,
+                            endpoints_tested,
+                            endpoints_planned,
+                        },
+                    },
+                    ScannerStatus::Panicked => EngineOutcome::Panicked,
+                    ScannerStatus::Skipped(reason) => EngineOutcome::Skipped(reason),
+                    ScannerStatus::Failed(reason) => EngineOutcome::Failed(reason),
+                };
+                if lifecycle || !matches!(&outcome, EngineOutcome::Done { findings: 0, .. }) {
+                    riftlock_core::logln!("{}", outcome_line(&provider, &outcome));
+                }
+            }
+            ScanEvent::ScanComplete { .. } => {}
+        }
+    }
+}
+
+/// Convenience wrapper for CLI/test callers that do not pass an external
+/// `ScanEvent` channel; events are consumed by the built-in CLI renderer.
+#[allow(clippy::too_many_arguments)]
 async fn run_scanners(
+    parsed: &Url,
+    provider: &str,
+    depth: Depth,
+    bearer: Option<&str>,
+    cookie: Option<&str>,
+    lab_guard: Option<riftlock_core::LabGuard>,
+    guard: &ScopeGuard,
+    passive: bool,
+    quiet: bool,
+    wordlist: Option<&str>,
+    coverage: &riftlock_core::Coverage,
+    checkpoint: Option<&mut Checkpoint>,
+    discovery_budget: Duration,
+) -> Result<
+    (
+        Vec<Finding>,
+        usize,
+        usize,
+        usize,
+        usize,
+        Option<String>,
+        usize,
+        riftlock_core::CrawlMetrics,
+        Vec<String>,
+    ),
+    i32,
+> {
+    run_scanners_with_events(
+        parsed,
+        provider,
+        depth,
+        bearer,
+        cookie,
+        lab_guard,
+        guard,
+        passive,
+        quiet,
+        wordlist,
+        coverage,
+        checkpoint,
+        discovery_budget,
+        None,
+    )
+    .await
+}
+
+/// Run the full scan pipeline while emitting structured [`ScanEvent`] values.
+/// When `external_tx` is `None`, the CLI renderer consumes the channel so both
+/// CLI and TUI share the exact same event stream.
+#[allow(clippy::too_many_arguments)] // one scan pipeline, 13 real inputs
+async fn run_scanners_with_events(
     parsed: &Url,
     provider: &str,
     depth: Depth,
@@ -1115,6 +1392,7 @@ async fn run_scanners(
     coverage: &riftlock_core::Coverage,
     mut checkpoint: Option<&mut Checkpoint>,
     discovery_budget: Duration,
+    external_tx: Option<tokio::sync::mpsc::UnboundedSender<ScanEvent>>,
 ) -> Result<
     (
         Vec<Finding>,
@@ -1174,6 +1452,18 @@ async fn run_scanners(
     let sessions = riftlock_core::SessionMatrix::from_env();
     let fetch_cache = riftlock_fingerprint::FetchCache::default();
     let _spinner = riftlock_core::logger::start_spinner("scanning");
+    // Lifecycle progress is on by default at read depth and above; --quiet
+    // suppresses only these lines, never findings, warnings or the report.
+    let lifecycle = !quiet && !matches!(depth, Depth::Normal);
+    // Both CLI and TUI consume the exact same ScanEvent stream.
+    let (owned_cli_consumer, event_tx) = match external_tx {
+        Some(tx) => (None, tx),
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let handle = tokio::spawn(consume_cli_events(rx, lifecycle));
+            (Some(handle), tx)
+        }
+    };
     // Keep the path-only inventory for legacy scanners; method-aware scanners
     // also receive the preserved methods and never derive new request verbs.
     let (
@@ -1224,10 +1514,9 @@ async fn run_scanners(
         // Discovery is budget-capped like the engines: a slow or WAF'd
         // target must not spend the scan's fail-fast bar on the crawl. A
         // timed-out discovery scans the target root only.
-        riftlock_core::logln!(
-            "{}",
-            ui::theme::neon_orange("[>] Discovery started: page, bundles, crawl")
-        );
+        let _ = event_tx.send(ScanEvent::DiscoveryStarted {
+            target: parsed.to_string(),
+        });
         // Reserve room for the root page and bundles, but bound the margin
         // to a quarter of short discovery budgets so a larger fallback request
         // cap cannot expire crawling immediately.
@@ -1298,13 +1587,28 @@ async fn run_scanners(
         riftlock_core::logln!("[x] Target unreachable ({detail}). Aborting scan.");
         return Err(EXIT_ERROR);
     }
-    riftlock_core::logln!(
-        "{}",
-        ui::theme::neon_orange(&format!(
-            "[+] Discovery finished: {} endpoints",
-            endpoints.len()
-        ))
-    );
+    let _ = event_tx.send(ScanEvent::DiscoveryFinished {
+        endpoints_discovered: endpoints.len(),
+        error: discovery_error.clone(),
+    });
+    for ep in &endpoint_methods {
+        let _ = event_tx.send(ScanEvent::EndpointDiscovered {
+            url: ep.path.clone(),
+            method: ep.method.clone(),
+            status: None,
+            source: "discovery".to_owned(),
+        });
+    }
+    for ep in &endpoints {
+        if !endpoint_methods.iter().any(|m| m.path == *ep) {
+            let _ = event_tx.send(ScanEvent::EndpointDiscovered {
+                url: ep.clone(),
+                method: "GET".to_owned(),
+                status: None,
+                source: "crawl".to_owned(),
+            });
+        }
+    }
     for line in ui::lifecycle::print_attack_surface(
         depth.label(),
         &endpoints,
@@ -1370,9 +1674,6 @@ async fn run_scanners(
     // yields completion order, but slots are drained in spawn order below.
     let mut set = tokio::task::JoinSet::<EngineReport>::new();
     let mut idx = 0usize;
-    // Lifecycle progress is on by default at read depth and above; --quiet
-    // suppresses only these lines, never findings, warnings or the report.
-    let lifecycle = !quiet && !matches!(depth, Depth::Normal);
     // Resume: engines the checkpoint marks completed already ran to the end
     // and their findings were checkpointed — re-running them would re-fire
     // (possibly destructive) probes for no new evidence.
@@ -1394,56 +1695,34 @@ async fn run_scanners(
                         // No planned endpoint means no work: spawning would
                         // only record a budget timeout as an engine failure.
                         // Record the skip instead.
-                        if lifecycle {
-                            riftlock_core::logln!(
-                                "{}",
-                                ui::lifecycle::outcome_line(
-                                    $name,
-                                    &EngineOutcome::Skipped(engine_skip_reason(
-                                        $name, &endpoints, depth, passive
-                                    ))
-                                )
-                            );
-                        }
+                        let _ = event_tx.send(ScanEvent::ScannerSkipped {
+                            provider: $name.to_owned(),
+                            reason: engine_skip_reason($name, &endpoints, depth, passive),
+                        });
                     } else if $name == "MassAssignment" && guard.is_read_only() {
                         coverage.endpoint_skipped_at(
                             parsed.as_str(),
                             riftlock_core::SkipReason::ReadOnly,
                         );
-                        if lifecycle {
-                            riftlock_core::logln!(
-                                "{}",
-                                ui::lifecycle::outcome_line(
-                                    $name,
-                                    &EngineOutcome::Skipped(
-                                        "skipped in read-only mode (write probes require godmode + --lab)".to_owned()
-                                    )
-                                )
-                            );
-                        }
+                        let _ = event_tx.send(ScanEvent::ScannerSkipped {
+                            provider: $name.to_owned(),
+                            reason: "skipped in read-only mode (write probes require godmode + --lab)".to_owned(),
+                        });
                     } else if $name == "MassAssignment" && lab_guard.is_none() {
                         coverage.endpoint_skipped_at(
                             parsed.as_str(),
                             riftlock_core::SkipReason::NoLabGuard,
                         );
-                        if lifecycle {
-                            riftlock_core::logln!(
-                                "{}",
-                                ui::lifecycle::outcome_line(
-                                    $name,
-                                    &EngineOutcome::Skipped(
-                                        "no lab authorization (--lab scope file required for write probes)".to_owned()
-                                    )
-                                )
-                            );
-                        }
+                        let _ = event_tx.send(ScanEvent::ScannerSkipped {
+                            provider: $name.to_owned(),
+                            reason: "no lab authorization (--lab scope file required for write probes)".to_owned(),
+                        });
                     } else {
-                        if lifecycle {
-                            riftlock_core::logln!(
-                                "{}",
-                                ui::lifecycle::started_line($name, budget, planned)
-                            );
-                        }
+                        let _ = event_tx.send(ScanEvent::ScannerStarted {
+                            provider: $name.to_owned(),
+                            planned_endpoints: planned,
+                            budget_secs: budget.as_secs(),
+                        });
                         let engine_cov = $engine_cov;
                         set.spawn(async move {
                             let started = std::time::Instant::now();
@@ -1650,12 +1929,11 @@ async fn run_scanners(
             let guard = guard.clone();
             let planned = ctx.endpoints.len();
             let budget = engine_budget(depth);
-            if lifecycle {
-                riftlock_core::logln!(
-                    "{}",
-                    ui::lifecycle::started_line("Supabase (dynamic)", budget, planned)
-                );
-            }
+            let _ = event_tx.send(ScanEvent::ScannerStarted {
+                provider: "Supabase (dynamic)".to_owned(),
+                planned_endpoints: planned,
+                budget_secs: budget.as_secs(),
+            });
             let engine_cov = coverage.fork();
             scanner.coverage = engine_cov.clone();
             set.spawn(async move {
@@ -1690,12 +1968,11 @@ async fn run_scanners(
             let guard = guard.clone();
             let planned = ctx.endpoints.len();
             let budget = engine_budget(depth);
-            if lifecycle {
-                riftlock_core::logln!(
-                    "{}",
-                    ui::lifecycle::started_line("Next.js (dynamic)", budget, planned)
-                );
-            }
+            let _ = event_tx.send(ScanEvent::ScannerStarted {
+                provider: "Next.js (dynamic)".to_owned(),
+                planned_endpoints: planned,
+                budget_secs: budget.as_secs(),
+            });
             let engine_cov = coverage.fork();
             scanner.coverage = engine_cov.clone();
             set.spawn(async move {
@@ -1749,9 +2026,11 @@ async fn run_scanners(
         let http = http.clone();
         let guard = guard.clone();
         let budget = engine_budget(depth).max(Duration::from_secs(30));
-        if lifecycle {
-            riftlock_core::logln!("{}", ui::lifecycle::started_line("Source", budget, 1));
-        }
+        let _ = event_tx.send(ScanEvent::ScannerStarted {
+            provider: "Source".to_owned(),
+            planned_endpoints: 1,
+            budget_secs: budget.as_secs(),
+        });
         let engine_cov = coverage.fork();
         let source = SourceScanner {
             coverage: engine_cov.clone(),
@@ -1784,12 +2063,13 @@ async fn run_scanners(
     let mut ok_results = 0usize;
     let mut failures = 0usize;
     let mut clean = 0usize;
-    let (slots, streamed, planned_endpoints, unreached_endpoints) = drain_scans(
+    let (slots, streamed, planned_endpoints, unreached_endpoints) = drain_scans_with_events(
         set,
         idx,
         checkpoint.as_deref_mut(),
         generic_events_rx,
-        lifecycle,
+        Some(&event_tx),
+        lab_guard.as_ref(),
     )
     .await;
     for slot in slots {
@@ -1848,8 +2128,15 @@ async fn run_scanners(
     }
     // Passive tech fingerprinting rides the same pipeline: page + bundle
     // markers become informational TechFingerprint evidence.
+    let _ = event_tx.send(ScanEvent::ScannerStarted {
+        provider: "Fingerprint".to_owned(),
+        planned_endpoints: 1,
+        budget_secs: FINGERPRINT_BUDGET.as_secs(),
+    });
+    let fingerprint_started = std::time::Instant::now();
     let fingerprint_check = coverage.begin_check();
-    match tokio::time::timeout(
+    let mut fp_findings = 0usize;
+    let fp_status = match tokio::time::timeout(
         FINGERPRINT_BUDGET,
         riftlock_fingerprint::tech_url(&http, parsed, guard, coverage, &fetch_cache),
     )
@@ -1864,22 +2151,44 @@ async fn run_scanners(
                     confidence: m.confidence,
                 }) {
                     f.set_scanner("Fingerprint");
+                    let _ = event_tx.send(ScanEvent::Finding {
+                        provider: "Fingerprint".to_owned(),
+                        finding: f.clone(),
+                    });
                     findings.push(f);
+                    fp_findings += 1;
                 }
             }
+            ScannerStatus::Done
         }
-        Ok(Err(_)) => {
+        Ok(Err(e)) => {
             let _ = fingerprint_check.finish(riftlock_core::CheckState::Failed);
+            ScannerStatus::Failed(e.to_string())
         }
         Err(_) => {
             riftlock_core::logln!("[!] Warning: fingerprinting exceeded its budget; skipped.");
             let _ = fingerprint_check.finish(riftlock_core::CheckState::TimedOut);
+            ScannerStatus::Failed("exceeded budget".to_owned())
         }
-    }
+    };
+    let _ = event_tx.send(ScanEvent::ScannerFinished {
+        provider: "Fingerprint".to_owned(),
+        status: fp_status,
+        elapsed_ms: fingerprint_started.elapsed().as_millis() as u64,
+        findings_count: fp_findings,
+        checks_completed: 1,
+        checks_attempted: 1,
+        endpoints_tested: 1,
+        endpoints_planned: 1,
+    });
     for url in http.circuit_skipped() {
         coverage.endpoint_at(&url, riftlock_core::EndpointOutcome::CircuitOpen);
     }
     finalize_findings(&mut findings);
+    drop(event_tx);
+    if let Some(handle) = owned_cli_consumer {
+        let _ = handle.await;
+    }
     Ok((
         findings,
         failures,
@@ -2100,6 +2409,7 @@ fn dedup_key(evidence: &Evidence) -> String {
 
 /// Buffer verified findings for the final section and report each tested
 /// endpoint as it finishes: pink when it proved something, white when not.
+#[allow(clippy::too_many_arguments)]
 fn handle_generic_event(
     event: GenericEvent,
     streamed: &mut Vec<checkpoint::CheckpointFinding>,
@@ -2107,11 +2417,29 @@ fn handle_generic_event(
     seen: &mut HashSet<String>,
     checkpoint: &mut Option<&mut Checkpoint>,
     scanner: &str,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<ScanEvent>>,
+    lab_guard: Option<&riftlock_core::LabGuard>,
 ) {
     match event {
         GenericEvent::Finding(evidence) => {
             if let Some(checkpoint) = checkpoint.as_deref_mut() {
                 checkpoint.record_streamed_finding(&evidence, scanner);
+            }
+            if let Some(tx) = event_tx {
+                let admitted = riftlock_core::ProofGate::admit(evidence.clone()).ok().or_else(
+                    || {
+                        lab_guard.and_then(|lab| {
+                            riftlock_core::ProofGate::admit_lab(evidence.clone(), lab).ok()
+                        })
+                    },
+                );
+                if let Some(mut finding) = admitted {
+                    finding.set_scanner(scanner);
+                    let _ = tx.send(ScanEvent::Finding {
+                        provider: scanner.to_owned(),
+                        finding,
+                    });
+                }
             }
             streamed.push(checkpoint::CheckpointFinding {
                 evidence,
@@ -2119,11 +2447,27 @@ fn handle_generic_event(
             });
         }
         GenericEvent::EndpointComplete {
-            endpoint, found, ..
+            completed,
+            total,
+            endpoint,
+            found,
         } => {
             seen.insert(endpoint.clone());
-            // Progress for a clean endpoint is noise; only a finding is news.
-            if found {
+            let pct = if total == 0 {
+                1.0
+            } else {
+                (completed as f32 / total as f32).clamp(0.0, 1.0)
+            };
+            if let Some(tx) = event_tx {
+                let _ = tx.send(ScanEvent::ScannerProgress {
+                    provider: scanner.to_owned(),
+                    pct,
+                    completed,
+                    total,
+                    endpoint: Some(endpoint),
+                    found,
+                });
+            } else if found {
                 let line = ui::theme::blush_pink(&format!("  [+] {endpoint}"));
                 riftlock_core::logln!("{line}");
             }
@@ -2132,17 +2476,53 @@ fn handle_generic_event(
             seen.insert(endpoint.clone());
             riftlock_core::logln!("  [~] {endpoint} (skipped: {reason})");
         }
-        GenericEvent::EndpointsStarted { endpoints, .. } => *expected = endpoints,
+        GenericEvent::EndpointsStarted { endpoints, total } => {
+            if let Some(tx) = event_tx {
+                let _ = tx.send(ScanEvent::ScannerProgress {
+                    provider: scanner.to_owned(),
+                    pct: 0.0,
+                    completed: 0,
+                    total,
+                    endpoint: None,
+                    found: false,
+                });
+            }
+            *expected = endpoints;
+        }
     }
 }
 
 /// Collect every engine result in spawn order, isolating scanner panics.
+#[cfg(test)]
 async fn drain_scans(
+    set: tokio::task::JoinSet<EngineReport>,
+    total: usize,
+    checkpoint: Option<&mut Checkpoint>,
+    events: tokio::sync::mpsc::Receiver<GenericEvent>,
+    lifecycle: bool,
+) -> (
+    Vec<Option<(&'static str, ScanResult)>>,
+    Vec<checkpoint::CheckpointFinding>,
+    usize,
+    Vec<String>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let consumer = tokio::spawn(consume_cli_events(rx, lifecycle));
+    let out = drain_scans_with_events(set, total, checkpoint, events, Some(&tx), None).await;
+    drop(tx);
+    let _ = consumer.await;
+    out
+}
+
+/// Collect every engine result in spawn order while emitting structured
+/// [`ScanEvent`] updates as engines progress and finish.
+async fn drain_scans_with_events(
     mut set: tokio::task::JoinSet<EngineReport>,
     total: usize,
     mut checkpoint: Option<&mut Checkpoint>,
     mut events: tokio::sync::mpsc::Receiver<GenericEvent>,
-    lifecycle: bool,
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<ScanEvent>>,
+    lab_guard: Option<&riftlock_core::LabGuard>,
 ) -> (
     Vec<Option<(&'static str, ScanResult)>>,
     Vec<checkpoint::CheckpointFinding>,
@@ -2176,30 +2556,44 @@ async fn drain_scans(
                                 + snapshot.endpoints_circuit_open,
                         }
                     });
-                    let outcome = match &result {
+                    let (status, findings_count) = match &result {
                         Some(Ok(fs)) => {
                             let mut unique = fs.clone();
                             dedup_findings(&mut unique);
-                            EngineOutcome::Done {
-                                elapsed,
-                                findings: unique.len(),
-                                stats,
+                            if let Some(tx) = event_tx {
+                                for finding in &unique {
+                                    let mut tagged = finding.clone();
+                                    tagged.set_scanner(name);
+                                    let _ = tx.send(ScanEvent::Finding {
+                                        provider: name.to_owned(),
+                                        finding: tagged,
+                                    });
+                                }
                             }
+                            (ScannerStatus::Done, unique.len())
                         }
-                        None => EngineOutcome::Panicked,
-                        Some(Err(riftlock_core::ScanError::Scope(_))) => EngineOutcome::Skipped("scope rejection; engine incomplete".to_string()),
-                        Some(Err(riftlock_core::ScanError::NotApplicable(reason))) => {
-                            EngineOutcome::Skipped(format!("not applicable: {reason}"))
-                        }
-                        Some(Err(e)) => EngineOutcome::Failed(e.to_string()),
+                        None => (ScannerStatus::Panicked, 0),
+                        Some(Err(riftlock_core::ScanError::Scope(_))) => (
+                            ScannerStatus::Skipped("scope rejection; engine incomplete".to_string()),
+                            0,
+                        ),
+                        Some(Err(riftlock_core::ScanError::NotApplicable(reason))) => (
+                            ScannerStatus::Skipped(format!("not applicable: {reason}")),
+                            0,
+                        ),
+                        Some(Err(e)) => (ScannerStatus::Failed(e.to_string()), 0),
                     };
-                    // Lifecycle mode reports every engine, so a clean engine is
-                    // visibly finished rather than silently absent. Quiet mode
-                    // keeps only findings and failures, which are always news.
-                    if lifecycle
-                        || !matches!(&outcome, EngineOutcome::Done { findings: 0, .. })
-                    {
-                        riftlock_core::logln!("{}", outcome_line(name, &outcome));
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(ScanEvent::ScannerFinished {
+                            provider: name.to_owned(),
+                            status,
+                            elapsed_ms: elapsed.as_millis() as u64,
+                            findings_count,
+                            checks_completed: stats.checks_completed,
+                            checks_attempted: stats.checks_attempted,
+                            endpoints_tested: stats.endpoints_tested,
+                            endpoints_planned: stats.endpoints_planned,
+                        });
                     }
                     if let Some(cp) = checkpoint.as_deref_mut() {
                         match &result {
@@ -2224,6 +2618,8 @@ async fn drain_scans(
                             &mut seen,
                             &mut checkpoint,
                             "Generic",
+                            event_tx,
+                            lab_guard,
                         )
                     }
                     None => events_open = false,
@@ -2241,6 +2637,8 @@ async fn drain_scans(
             &mut seen,
             &mut checkpoint,
             "Generic",
+            event_tx,
+            lab_guard,
         );
     }
     // The generic engine's own plan (base URL + probeable discovered

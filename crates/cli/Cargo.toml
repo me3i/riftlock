@@ -51,6 +51,8 @@ serde_json.workspace = true
 url.workspace = true
 colored.workspace = true
 futures-util.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true

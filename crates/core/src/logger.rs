@@ -4,11 +4,30 @@
 
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+
+type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 static LINE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static SPINNER_ON: AtomicBool = AtomicBool::new(false);
+static SINK: LazyLock<Mutex<Option<LogSink>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Install a redirect sink for all `logln!` lines (used by the live TUI so
+/// scanner/discovery logs never write over the alternate screen). Pass `None`
+/// to restore direct stderr output.
+pub fn set_sink(sink: Option<LogSink>) {
+    let mut guard = SINK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = sink;
+}
+
+fn active_sink() -> Option<LogSink> {
+    SINK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 /// A spinner line on the bottom of the terminal, erased when dropped.
 pub struct Spinner {
@@ -19,7 +38,10 @@ pub struct Spinner {
 /// A terminal is required; redirected stderr gets no escape sequences.
 #[must_use]
 pub fn start_spinner(label: &str) -> Spinner {
-    if !ansi_enabled(std::io::stderr().is_terminal()) || SPINNER_ON.swap(true, Ordering::Relaxed) {
+    if active_sink().is_some()
+        || !ansi_enabled(std::io::stderr().is_terminal())
+        || SPINNER_ON.swap(true, Ordering::Relaxed)
+    {
         return Spinner { handle: None };
     }
     let label = label.to_string();
@@ -152,6 +174,10 @@ fn color_discovery_tag(line: &str, terminal: bool) -> String {
 /// A poisoned lock still prints: a panicked scanner must not silence the
 /// rest of the run.
 pub fn line(msg: &str) {
+    if let Some(sink) = active_sink() {
+        sink(&sanitize(msg));
+        return;
+    }
     let _guard = LINE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

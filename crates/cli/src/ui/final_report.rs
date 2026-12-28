@@ -268,7 +268,7 @@ fn heading(lines: &mut Vec<String>, title: &str, rule: &str) {
     lines.push(rule.to_owned());
 }
 
-fn plain_details(variant: &str) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn plain_details(variant: &str) -> (&'static str, &'static str, &'static str) {
     match variant {
         "SqliError" | "SqliTimeDelay" | "SqlInjection" => (
             "The site uses visitor input in a database request without safely separating it.",
@@ -378,7 +378,7 @@ fn plain_details(variant: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-fn evidence_parts(evidence: &Evidence) -> (String, Value) {
+pub(crate) fn evidence_parts(evidence: &Evidence) -> (String, Value) {
     serde_json::to_value(evidence)
         .ok()
         .and_then(|v| {
@@ -388,7 +388,7 @@ fn evidence_parts(evidence: &Evidence) -> (String, Value) {
         .unwrap_or_else(|| ("Evidence".into(), Value::Null))
 }
 
-fn evidence_reference(body: &Value) -> Option<&str> {
+pub(crate) fn evidence_reference(body: &Value) -> Option<&str> {
     ["url", "endpoint", "path", "location", "manifest"]
         .iter()
         .find_map(|key| body.get(*key).and_then(Value::as_str))

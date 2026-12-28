@@ -5,6 +5,7 @@ pub mod config;
 pub mod coverage;
 pub mod crawl;
 pub mod dns;
+pub mod events;
 pub mod http;
 pub mod limiter;
 pub mod logger;
@@ -31,6 +32,7 @@ pub use coverage::{
 };
 pub use crawl::CrawlMetrics;
 pub use dns::{is_safe_ip, SafeResolve};
+pub use events::{ScanEvent, ScannerStatus};
 pub use http::{configure_host_rate, ScopedClient, ScopedRequestBuilder, MAX_REDIRECT_HOPS};
 pub use limiter::HostRateLimiter;
 pub use payloads::{
