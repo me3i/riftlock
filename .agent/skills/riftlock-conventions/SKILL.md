@@ -10,9 +10,11 @@ This skill exists because three separate bugs in this codebase's history
 new or modified scanner code skipping a step that every *other* scanner
 already did correctly. A six-scanner coverage-gap audit that followed found
 the same class again — scanners emitting findings with `checks: 0/0` because
-they were missing the registration step. This skill makes that step explicit
-and checkable, every time, rather than relying on someone noticing it
-missing in review.
+they were missing the registration step. A read-mode sweep across 14 public
+test sites then exposed three FP classes with the same root cause: detectors
+firing on response *shape* rather than evidence that the class is present.
+This skill makes those patterns explicit and checkable, every time, rather
+than relying on someone noticing them missing in review.
 
 ## Before writing any scanner code
 
@@ -30,7 +32,7 @@ missing in review.
    and adapt it, since the subtlety is almost always in how it handles
    Coverage, not in the trait itself.
 
-## The non-negotiable pattern (every scanner must follow all five)
+## The non-negotiable pattern (every scanner must follow all six)
 
 ### 1. Scope before anything else
 Every request a scanner makes must go through `ScopeGuard::check`,
@@ -76,24 +78,11 @@ or read-back request:
   `GenericEvent::EndpointSkipped { endpoint, reason }` and rendered as
   `({reason})` in the untested-surface report section. Use the
   existing `SkipReason` variants (`NoSession`, `ReadOnly`,
-  `NoLabGuard`, `OutOfScope`, `HostGated`, `NonHttp`, `Duplicate`,
-  `Other`); adding a new variant is a policy decision under "When a
-  decision isn't covered" below. A URL that is skipped and later
-  upgraded to Tested clears its `skip_reason` (`Inner::endpoint_at`
-  removes it when `final_outcome != Skipped`); do not rely on manual
-  cleanup.
-- **Known limitation (`MassAssignment`):** `MassAssignmentScanner`
-  requires method metadata (`POST`/`PUT`/`PATCH`) in `endpoint_methods`
-  when method inventory is present. Sites without OpenAPI or discovered
-  form-POST metadata (where all crawled links are tagged `GET`) have an
-  empty candidate set and skip with `SkipReason::Other`.
-- **Known limitation (`SSRF` XML-POST):** `SsrfScanner`'s
-  `probe_xml_post` path shares the same `endpoint_methods` dependency
-  — it runs only when discovery provides explicit `POST` method
-  metadata (e.g., from OpenAPI) and is verified only against a local
-  mock (`scan_proves_xml_post_ssrf`). It never runs in read-only mode
-  and does not guess `POST` methods on sites whose crawled links are
-  tagged `GET`.
+  `OutOfScope`, `HostGated`, `NonHttp`, `Duplicate`, `Other`); adding
+  a new variant is a policy decision under "When a decision isn't
+  covered" below. A URL that is skipped and later upgraded to Tested
+  clears its `skip_reason` (`Inner::endpoint_at` removes it when
+  `final_outcome != Skipped`); do not rely on manual cleanup.
 
 **Verification rule, before calling a scanner done:** write a test
 asserting that `findings.len() > 0` implies `checks_attempted >= 1`
@@ -131,6 +120,12 @@ a new `Evidence` variant or a new probe:
   across the codebase to confirm you've hit all three before calling
   it done. **Rule IDs are append-only — never rename or reuse one that
   has appeared in report output.**
+- **A `confirmed` finding requires evidence that PROVES the class is
+  present, not evidence that is merely CONSISTENT with it.** A response
+  shape, a header tolerance, or a substring match is consistent-with;
+  desync proof, an unescaped full payload, reflected database rows, or
+  a timing difference is proof. See section 6 for the specific rules
+  per evidence class.
 
 ### 4. Severity is derived, never hand-picked per finding
 `severity_of()` in `core/src/severity.rs` is the single source of
@@ -148,6 +143,15 @@ new variant needs a severity rule:
   is not the test. This exact invariant was the first bug fixed in
   this project's hardening pass — don't reintroduce a variant that
   violates it.
+- **Confidence reflects pattern specificity, not evidence provenance.**
+  `SensitiveDataExposure` with `data_type` matching a specific secret
+  format (stripe_secret_key, aws_access_key_id, private_key, ssn,
+  jwt_token, google_api_key, github_token, slack_token) is **Confirmed**
+  even when passively observed — the pattern itself is the proof. Only
+  generic `high_entropy_secret` is Potential — it's a guess. Provenance
+  (`passive_observation` vs `probe_derived`) is recorded in the evidence
+  JSON for traceability, but confidence should reflect the specificity
+  of the detection, not whether the HTTP request was GET vs POST.
 
 ### 5. Respect depth, read-only, and session-dependent gating
 - In passive/normal mode, the scanner should send nothing (or only
@@ -165,19 +169,92 @@ new variant needs a severity rule:
   check ran when it didn't. Record it as
   `SkipReason::NoSession` (see section 2), not a bare unit skip.
 
+### 6. Detectors must prove the class, not match a shape
+This section exists because 2026-12-28's read-mode sweep across 14
+public test sites exposed three FP classes that shared the same root
+cause: detectors firing on response *shape* rather than on evidence
+that the class is actually present. The rule from section 3 is the
+general form; this section gives the specific ones.
+
+**HttpSmuggling requires desync proof.** Firing because the server
+tolerated a malformed header is not smuggling — smuggling is a
+front/back desync (CL.TE, TE.CL, H2.CL), and the only proof is a leaked
+second HTTP response inside the first, or a timing/behavior difference
+between payloads that demonstrates the server parsed the request
+boundary differently. Witness: 5/5 non-IIS sites got CRITICAL
+HttpSmuggling — including google-gruyere.appspot.com (Google App
+Engine), where smuggling is not possible. Evidence attached to every
+one of those findings was just `{"endpoint":"...","method":"POST"}`
+with `confidence: confirmed, provenance: probe_derived` — no desync
+proof. **Require one of: (a) a leaked second response inside the first
+body; (b) a CL.TE vs TE.CL timing/behavior difference proving the
+server parsed the request boundary differently.** If neither is
+present, Info at most, or skip — no finding. Add a regression test
+that a mock server tolerant of malformed headers, but with no
+front/back desync, must NOT emit CRITICAL HttpSmuggling.
+
+**ReflectedXss requires the full payload unescaped.** A substring
+match ("alert(1)" inside "%3Cscript%3Ealert(1)%3C%2Fscript%3E") is not
+XSS — the payload was escaped, the browser renders it as text. Witness:
+public-firing-range `/escape/js/encodeURIComponent` confirmed XSS —
+that endpoint is a Firing Range demonstration of CORRECT escaping
+(`encodeURIComponent('<script>alert(1)</script>')` produces
+`%3Cscript%3Ealert(1)%3C%2Fscript%3E`, not exploitable). **Confirmation
+must require the full payload appears unescaped in the response body
+(context-aware: `<`, `>`, `"`, `'` as literal characters, not
+`%3C %3E %22 %27`).** Add a regression test that a response containing
+`%3Cscript%3Ealert(1)%3C%2Fscript%3E` does NOT emit ReflectedXss
+confirmed, and a response containing literal `<script>alert(1)</script>`
+does.
+
+**Suppression patterns for high-entropy detectors.** Detectors that
+match high-entropy strings must suppress on URL patterns that
+legitimately contain high-entropy non-secrets:
+- form/auth flow: `/forgot-password`, `/reset-password`, `/login`,
+  `/signup`, `/register`, `/token`, `/api/token`, `/auth/token`,
+  `/oauth/token`, `/oidc-client`, `/api/auth/*`
+- documentation: `/learn`, `/learn/*`, `/docs`, `/docs/*`, `/help`,
+  `/tutorial`, `/blog`, `/blog/*`, `/about`, `/faq`, `/swagger`,
+  `/swagger-json`, `/openapi.json`, `/api-docs`
+- server info: `/phpinfo.php`, `/info.php`, `/server-status`,
+  `/server-info`
+- static assets: `*.map`, `*.js`, `*.mjs`, `*.cjs` (downgrade to
+  Medium — do NOT suppress, since real secrets can end up in bundles)
+
+A pattern-matched secret (`sk_live_*`, `sk_test_*`, `AKIA*`, `ASIA*`,
+`-----BEGIN * PRIVATE KEY-----`, `ghp_*`, `github_pat_*`, `xox[baprs]-*`,
+`AIza*`) overrides suppression and stays High regardless of URL.
+Witness: dvaib.com/forgot-password HIGH (CSRF hidden input),
+dvaib.com/learn/owasp-agentic-top-10-2026 HIGH (documentation),
+vulnapi.testinvicti.com/api/token HIGH (token-issuing endpoint),
+pentest-ground.com/phpinfo.php HIGH (server info page).
+
+**Documented limitation (from earlier sessions).** `MassAssignmentScanner`
+and `SsrfScanner`'s `probe_xml_post` both require POST/PUT/PATCH method
+metadata in `endpoint_methods`. Sites without OpenAPI or discovered
+form-POST metadata skip with `SkipReason::Other` (MassAssignment) or
+silently don't run `probe_xml_post` (SSRF). This is a real gap, not a
+bug — the fix (form-POST discovery in `crates/discovery`) is deferred.
+A future scanner author who wants write-class probing to work on
+non-OpenAPI sites should add form-POST discovery there, not widen
+the probe payloads.
+
 ## Testing requirements before considering a scanner "done"
 
 1. Unit tests for the new logic itself, in the scanner's own crate.
 2. The coverage-registration regression test from step 2 above.
 3. The severity-ranking regression test from step 4 above, if a new
    Evidence variant was added.
-4. Run the **full workspace** gate, not just the touched crate:
+4. The false-positive regression test from step 6 above, if the new
+   detector matches any of the FP classes (shape-matching evidence,
+   entropy without pattern specificity, token-issuing endpoints).
+5. Run the **full workspace** gate, not just the touched crate:
    `cargo build --workspace && cargo test --workspace && cargo clippy
    --workspace --all-targets`. A change to shared types (`Evidence`,
    `Coverage`, `EndpointRecord`, checkpoint serialization) can silently
    break an unrelated scanner or the CLI's report rendering; only the
    full gate catches that.
-5. If the change touches checkpoint serialization (new fields on an
+6. If the change touches checkpoint serialization (new fields on an
    `Evidence` variant, `EndpointRecord`, or anything in
    `crates/cli/src/checkpoint.rs`), bump `CHECKPOINT_VERSION` and add
    a test that an old-version checkpoint fails to load with a clear,
@@ -198,6 +275,13 @@ and should not be made silently by whoever is writing the code:
   (e.g., how many consecutive failures before backing off a path,
   whether to guess a method when discovery doesn't know it).
 - Anything that would widen what godmode is allowed to do by default.
+- A new detector suppression pattern beyond the list in section 6 —
+  suppression is a policy choice (what's an FP vs a real finding) and
+  should be presented, not silently added.
+- A change to how confidence is derived for an existing evidence class
+  (e.g., "should `data_type`=stripe_secret_key really be Confirmed when
+  passive?"). Pattern specificity vs provenance is a rule; changing
+  the rule is a policy decision.
 
 For these, stop and present the decision explicitly — the options, the
 trade-off of each, and a recommendation — rather than picking one and
@@ -213,6 +297,10 @@ permits. It does not authorize:
 - Running destructive probes without explicit lab authorization.
 - Changing the existing severity table's ordering (only adding rules
   consistent with it).
+- Weakening a "confirmed" verification to be lenient (e.g., accepting
+  a substring match as XSS confirmation, or a header tolerance as
+  smuggling proof) — if the current detector is too lenient, tighten
+  it; do not loosen further.
 - An unattended, no-stopping-point implementation loop. Each scanner
   or feature should be built, tested, and reported on as its own
   checkpoint — the same discipline used throughout this project's

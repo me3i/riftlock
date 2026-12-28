@@ -165,22 +165,48 @@ pub fn severity_of(evidence: &Evidence) -> Severity {
 /// proven. An unverified sensitive-data match stays High until verified;
 /// everything else keeps its evidence tier, so confidence can only raise a
 /// provisional finding to its confirmed tier, never lower it.
-fn is_static_js_bundle(url: &str) -> bool {
+fn is_static_asset(url: &str) -> bool {
     let without_fragment = url.split('#').next().unwrap_or(url);
     let path = without_fragment
         .split('?')
         .next()
         .unwrap_or(without_fragment)
         .to_ascii_lowercase();
-    path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")
+    path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+        || path.ends_with(".map")
+}
+
+/// Effective confidence for reporting and severity ranking.
+/// Specific secret formats (`SensitiveDataExposure` where `data_type` is not
+/// `"high_entropy_secret"`) are pattern-proven even when passively observed,
+/// so their effective confidence is `Confirmed`. Generic `high_entropy_secret`
+/// stays `Potential`.
+#[must_use]
+pub fn effective_confidence(evidence: &Evidence, confidence: Confidence) -> Confidence {
+    if confidence == Confidence::Potential {
+        if let Evidence::SensitiveDataExposure { data_type, .. } = evidence {
+            if data_type != "high_entropy_secret" {
+                return Confidence::Confirmed;
+            }
+        }
+    }
+    confidence
 }
 
 #[must_use]
 pub fn severity_for(evidence: &Evidence, confidence: Confidence) -> Severity {
-    if confidence == Confidence::Potential {
+    if let Evidence::SensitiveDataExposure { url, data_type } = evidence {
+        if data_type == "google_api_key" && is_static_asset(url) {
+            return Severity::Medium;
+        }
+    }
+    let effective = effective_confidence(evidence, confidence);
+    if effective == Confidence::Potential {
         match evidence {
             Evidence::SensitiveDataExposure { url, data_type }
-                if data_type == "high_entropy_secret" && is_static_js_bundle(url) =>
+                if data_type == "high_entropy_secret" && is_static_asset(url) =>
             {
                 Severity::Medium
             }
@@ -670,7 +696,19 @@ mod tests {
             severity_for(&api_resp, Confidence::Potential),
             Severity::High
         );
-        assert_eq!(severity_for(&stripe, Confidence::Potential), Severity::High);
+        // Specific pattern formats are effectively Confirmed even when passively observed.
+        assert_eq!(
+            severity_for(&stripe, Confidence::Potential),
+            Severity::Critical
+        );
+        assert_eq!(
+            effective_confidence(&stripe, Confidence::Potential),
+            Confidence::Confirmed
+        );
+        assert_eq!(
+            effective_confidence(&api_resp, Confidence::Potential),
+            Confidence::Potential
+        );
         assert_eq!(
             severity_for(&js_bundle, Confidence::Confirmed),
             Severity::Critical
@@ -685,7 +723,7 @@ mod tests {
         };
         assert_eq!(
             severity_for(&sensitive, Confidence::Potential),
-            Severity::High
+            Severity::Critical
         );
         assert_eq!(
             severity_for(&sensitive, Confidence::Confirmed),

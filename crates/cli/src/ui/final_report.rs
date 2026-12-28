@@ -1,10 +1,8 @@
 //! Final scan output, assembled from the run's findings and coverage ledger.
 
 use crate::ui::theme::{aggregation, failure, scanning, term_width};
-use riftlock_core::{
-    Confidence, DiscoveredEndpoint, EndpointOutcome, EndpointRecord, Evidence, Finding,
-};
-use riftlock_report::{is_urgent_finding, plain_title, summarize, ScanCoverage};
+use riftlock_core::{DiscoveredEndpoint, EndpointOutcome, EndpointRecord, Evidence, Finding};
+use riftlock_report::{is_urgent_finding, summarize, urgent_group_label, ScanCoverage};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -39,13 +37,8 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
         if !is_urgent_finding(finding) {
             continue;
         }
-        let passive_sensitive_data = matches!(finding.confidence(), Confidence::Potential)
-            && matches!(finding.evidence(), Evidence::SensitiveDataExposure { .. });
         let (variant, body) = evidence_parts(finding.evidence());
-        let mut title = plain_title(&variant);
-        if passive_sensitive_data {
-            title = format!("[HIGH] {title} (needs verification)");
-        }
+        let title = urgent_group_label(finding);
         let reference = evidence_reference(&body)
             .map(|value| full_url(report.target, value))
             .unwrap_or_else(|| full_url(report.target, "/"));
@@ -159,6 +152,20 @@ pub fn render_final_report(report: &FinalReport<'_>) -> Vec<String> {
                     .join(", ")
             ));
             lines.extend(wrap_words(&format!("  Effect: {}", group.effect), width));
+        }
+        let has_cors = summary
+            .follow_up
+            .iter()
+            .any(|g| g.label == "CORS allows too many origins");
+        let has_insecure_cookie = summary
+            .follow_up
+            .iter()
+            .any(|g| g.label == "Configuration issue: cookie_insecure");
+        if has_cors && has_insecure_cookie {
+            lines.push(
+                "  See also: CORS allows too many origins alongside insecure cookies — credentials may be exposed cross-origin without HTTPS."
+                    .into(),
+            );
         }
     }
 
@@ -535,8 +542,8 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riftlock_core::{severity_of, ProofGate, Severity, SourceKind};
-    use riftlock_report::{follow_up_effect, follow_up_title};
+    use riftlock_core::{severity_of, Confidence, ProofGate, Severity, SourceKind};
+    use riftlock_report::{follow_up_effect, follow_up_title, plain_title};
 
     // The status text may carry ANSI color when a parallel test enables it.
     fn is_scan_status(line: &str, status: &str) -> bool {
@@ -758,11 +765,11 @@ mod tests {
         .expect("second auth bypass evidence admitted");
         let plural_report = render_for(&[high.clone(), second_high]);
         assert!(plural_report.iter().any(|line| {
-            line.contains("[!] YOUR SITE HAS 1 PROBLEM THAT NEEDS FIXING (2 findings).")
+            line.contains("[!] YOUR SITE HAS 2 PROBLEMS THAT NEED FIXING (2 findings).")
         }));
         assert!(plural_report
             .iter()
-            .any(|line| line.contains("[!!] FIX THESE FIRST (1 issues, 2 findings)")));
+            .any(|line| line.contains("[!!] FIX THESE FIRST (2 issues, 2 findings)")));
 
         let clean_report = render_for(&[]);
         assert!(clean_report
@@ -873,17 +880,58 @@ mod tests {
     fn passive_sensitive_data_is_labeled_high_and_needs_verification() {
         let finding = ProofGate::admit(Evidence::SensitiveDataExposure {
             url: "https://example.test/config".into(),
-            data_type: "api key".into(),
+            data_type: "high_entropy_secret".into(),
         })
         .expect("passive evidence admitted");
         assert_eq!(finding.confidence(), Confidence::Potential);
         let report = render_for(std::slice::from_ref(&finding)).join("\n");
-        assert!(report.contains("[HIGH] Files are reachable without a login (needs verification)"));
+        assert!(report.contains(
+            "[HIGH] Files are reachable without a login: high_entropy_secret (needs verification)"
+        ));
         assert!(report.contains(
             "Some findings are based on passive observation and may need manual verification."
         ));
         assert!(!report.contains("[CRITICAL]"));
         assert_eq!(severity_of(finding.evidence()), Severity::Critical);
+    }
+
+    #[test]
+    fn sensitive_data_exposure_groups_by_data_type_and_reconciles_counts() {
+        let findings = vec![
+            ProofGate::admit(Evidence::SensitiveDataExposure {
+                url: "https://pentest-ground.com/a".into(),
+                data_type: "stripe_secret_key".into(),
+            })
+            .expect("stripe"),
+            ProofGate::admit(Evidence::SensitiveDataExposure {
+                url: "https://pentest-ground.com/b".into(),
+                data_type: "aws_access_key_id".into(),
+            })
+            .expect("aws"),
+            ProofGate::admit(Evidence::SensitiveDataExposure {
+                url: "https://pentest-ground.com/c".into(),
+                data_type: "high_entropy_secret".into(),
+            })
+            .expect("entropy"),
+            ProofGate::admit(Evidence::SecurityMisconfiguration {
+                url: "https://pentest-ground.com/".into(),
+                issue: "cookie_insecure".into(),
+                severity: "Medium".into(),
+            })
+            .expect("cookie"),
+        ];
+        let summary = summarize(&findings);
+        assert_eq!(summary.urgent_group_count, 3);
+        assert_eq!(summary.urgent_count + summary.minor_count, findings.len());
+        let follow_up_sum: usize = summary.follow_up.iter().map(|g| g.count).sum();
+        assert_eq!(follow_up_sum, summary.minor_count);
+        assert!(
+            summary
+                .follow_up
+                .iter()
+                .all(|g| g.label != "Minor configuration issue"),
+            "generic Minor configuration issue label must not hide actual issue names"
+        );
     }
 
     #[test]

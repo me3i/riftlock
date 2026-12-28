@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 /// Bumped when the checkpoint layout changes; a loader refuses files from
 /// another version instead of misreading them.
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
 
 /// The scan settings a resume restores (the resolved `ScanOptions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +102,11 @@ pub struct Checkpoint {
     /// Why the last discovery attempt failed or was partial, when it did.
     #[serde(default)]
     pub discovery_error: Option<String>,
+    /// True when the scan aborted before discovery completed; `--resume`
+    /// refuses aborted checkpoints with a clear message instead of silently
+    /// re-running from scratch.
+    #[serde(default)]
+    pub aborted: bool,
     /// RPC function names and Next.js action ids discovery found.
     pub rpc_functions: Vec<String>,
     pub action_ids: Vec<String>,
@@ -133,6 +138,7 @@ impl PartialEq for Checkpoint {
             && self.discovered_endpoint_methods == other.discovered_endpoint_methods
             && self.discovery_complete == other.discovery_complete
             && self.discovery_error == other.discovery_error
+            && self.aborted == other.aborted
             && self.rpc_functions == other.rpc_functions
             && self.action_ids == other.action_ids
             && self.completed_tasks == other.completed_tasks
@@ -165,6 +171,7 @@ impl Checkpoint {
             discovered_endpoint_methods: Vec::new(),
             discovery_complete: false,
             discovery_error: None,
+            aborted: false,
             rpc_functions: Vec::new(),
             action_ids: Vec::new(),
             completed_tasks: Vec::new(),
@@ -219,6 +226,12 @@ impl Checkpoint {
                 ck.checkpoint_version
             ));
         }
+        if ck.aborted {
+            return Err(
+                "previous scan aborted during discovery — restart with a fresh scan (without --resume)"
+                    .to_owned(),
+            );
+        }
         ck.finding_keys = ck
             .findings
             .iter()
@@ -247,6 +260,15 @@ impl Checkpoint {
             }
         }
         Ok(ck)
+    }
+
+    /// Mark this checkpoint aborted before discovery completed and persist it
+    /// so `--resume` reports a clear message instead of silently re-scanning.
+    pub fn mark_aborted(&mut self, reason: &str) {
+        self.aborted = true;
+        self.discovery_complete = false;
+        self.discovery_error = Some(reason.to_owned());
+        self.save();
     }
 
     /// Delete the checkpoint files: called when the scan completed, so only
@@ -577,12 +599,47 @@ mod tests {
         let err = Checkpoint::load("scan-test-v1").expect_err("v1 checkpoint must be rejected");
         ck.remove();
         assert!(
-            err.contains("checkpoint version 1 is not supported (expected 2)"),
+            err.contains("checkpoint version 1 is not supported (expected 3)"),
             "unexpected error: {err}"
         );
         assert!(
             err.contains("without --resume"),
             "error should be actionable: {err}"
+        );
+    }
+
+    #[test]
+    fn v2_checkpoint_fails_with_actionable_error() {
+        let mut ck = sample();
+        ck.scan_id = "scan-test-v2".into();
+        ck.checkpoint_version = 2;
+        ck.save();
+        let err = Checkpoint::load("scan-test-v2").expect_err("v2 checkpoint must be rejected");
+        ck.remove();
+        assert!(
+            err.contains("checkpoint version 2 is not supported (expected 3)"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("without --resume"),
+            "error should be actionable: {err}"
+        );
+    }
+
+    #[test]
+    fn aborted_checkpoint_refuses_resume_with_clear_error() {
+        let mut ck = sample();
+        ck.scan_id = format!("scan-test-aborted-{}", std::process::id());
+        ck.mark_aborted("target unreachable: 503");
+        let err = Checkpoint::load(&ck.scan_id).expect_err("aborted checkpoint must be rejected");
+        ck.remove();
+        assert!(
+            err.contains("aborted during discovery"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("fresh scan"),
+            "error should tell user to restart: {err}"
         );
     }
 }

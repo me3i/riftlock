@@ -96,7 +96,9 @@ fn to_html_inner(
         } else {
             esc(crate::rule_id(finding.evidence()))
         };
-        let passive_title = if finding.confidence() == Confidence::Potential
+        let effective =
+            riftlock_core::effective_confidence(finding.evidence(), finding.confidence());
+        let passive_title = if effective == Confidence::Potential
             && matches!(finding.evidence(), Evidence::SensitiveDataExposure { .. })
         {
             " (needs verification)"
@@ -463,7 +465,7 @@ mod tests {
     fn potential_sensitive_data_is_displayed_as_high_in_all_severity_apis() {
         let finding = make(Evidence::SensitiveDataExposure {
             url: "https://x/config".into(),
-            data_type: "api key".into(),
+            data_type: "high_entropy_secret".into(),
         });
         assert_eq!(crate::severity(&finding), "High");
         let out = to_html(std::slice::from_ref(&finding));
@@ -472,6 +474,18 @@ mod tests {
         assert!(out.contains("SensitiveDataExposure (needs verification)"));
         assert!(out.contains("Some findings are based on passive observation"));
         assert!(!out.contains("[CRITICAL] SensitiveDataExposure"));
+    }
+
+    #[test]
+    fn specific_pattern_sensitive_data_is_confirmed_not_needs_verification() {
+        let finding = make(Evidence::SensitiveDataExposure {
+            url: "https://x/config".into(),
+            data_type: "stripe_secret_key".into(),
+        });
+        assert_eq!(crate::severity(&finding), "Critical");
+        let out = to_html(std::slice::from_ref(&finding));
+        assert!(!out.contains("(needs verification)"));
+        assert!(out.contains("[CRITICAL] SensitiveDataExposure"));
     }
 
     #[test]

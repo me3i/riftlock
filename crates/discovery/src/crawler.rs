@@ -946,10 +946,15 @@ fn bundle_endpoints(
         };
         let endpoint_path = endpoint.path();
         let normalized_path = endpoint_path.to_ascii_lowercase();
-        if endpoint_path.contains(['"', '\'', '\\'])
+        // Skip quotes, escapes, and JS template-literal artifacts (`${...}`,
+        // stray `}`, or percent-encoded braces).
+        if endpoint_path.contains(['"', '\'', '\\', '}'])
+            || endpoint_path.contains("${")
             || normalized_path.contains("%22")
             || normalized_path.contains("%27")
             || normalized_path.contains("%5c")
+            || normalized_path.contains("%7b")
+            || normalized_path.contains("%7d")
         {
             continue;
         }
@@ -1914,5 +1919,29 @@ mod tests {
         assert_eq!(metrics.termination_reason, "page_budget");
         assert_eq!(metrics.remaining, 0, "{metrics:?}");
         assert!(metrics.skipped > 0, "queued items are skipped at the cap");
+    }
+
+    #[test]
+    fn bundle_endpoints_skips_js_template_literals() {
+        // Intentional template-artifact filtering: includes bare `}` as well as
+        // `${`, `%7b`, and `%7d`. If a site's endpoint count drops after this
+        // change, bare `}` in a real URL path is the likely cause.
+        let page = Url::parse("https://dvaib.com/app").expect("url");
+        let guard = ScopeGuard::new_lab(&["https://dvaib.com"]).expect("guard");
+        let source = r#"
+            fetch("/api/scenarios/${e}/reset");
+            fetch("/api/scenarios/$%7Be%7D/reset");
+            fetch("/api/scenarios/real");
+        "#;
+        let mut found = Vec::new();
+        let endpoints = bundle_endpoints(source, &page, &guard, &mut found);
+        assert!(
+            !endpoints.iter().any(|u| {
+                let p = u.path().to_ascii_lowercase();
+                p.contains("%7b") || p.contains("%7d") || p.contains("${") || p.contains('}')
+            }),
+            "template literal path leaked into endpoints: {endpoints:?}"
+        );
+        assert!(endpoints.iter().any(|u| u.path() == "/api/scenarios/real"));
     }
 }

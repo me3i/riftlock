@@ -141,17 +141,44 @@ async fn probe(
     }
 }
 
-/// Whether a raw response proves the server mishandled the conflicting
-/// framing: a 400/501 that *references* one of the conflicting headers (the
-/// server saw both framings and told us so). A generic 400, a 200, or any
-/// other status is a checked negative — not evidence.
-fn is_smuggling_response(resp: &[u8]) -> bool {
+/// Whether a raw HTTP response contains a leaked second HTTP response inside
+/// the first response body — direct proof of a front/back desync.
+fn has_leaked_second_response(resp: &[u8]) -> bool {
     let text = String::from_utf8_lossy(resp);
-    let Some(status) = text.split_whitespace().nth(1) else {
+    let body = if let Some(idx) = text.find("\r\n\r\n") {
+        &text[idx + 4..]
+    } else if let Some(idx) = text.find("\n\n") {
+        &text[idx + 2..]
+    } else {
         return false;
     };
-    (status == "400" || status == "501")
-        && (text.contains("Content-Length") || text.contains("Transfer-Encoding"))
+    contains_http_status_line(body)
+}
+
+/// Returns true if `body` starts with or contains a line beginning with an
+/// HTTP/1.x status line (e.g. `HTTP/1.1 200 OK` or `HTTP/1.0 404 Not Found`).
+fn contains_http_status_line(body: &str) -> bool {
+    body.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("HTTP/1.1 ")
+            .or_else(|| trimmed.strip_prefix("HTTP/1.0 "));
+        matches!(
+            rest,
+            Some(s) if s.len() >= 3 && s.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+        )
+    })
+}
+
+/// Whether the CL.TE and TE.CL probes produced a differential hang vs response,
+/// proving the server parsed the request boundary differently between the two
+/// conflicting framings.
+fn has_differential_desync(cl_te: &ProbeOutcome, te_cl: &ProbeOutcome) -> bool {
+    matches!(
+        (cl_te, te_cl),
+        (ProbeOutcome::Hang, ProbeOutcome::Response(_))
+            | (ProbeOutcome::Response(_), ProbeOutcome::Hang)
+    )
 }
 
 impl Scanner for SmugglingScanner {
@@ -195,45 +222,71 @@ impl Scanner for SmugglingScanner {
             Some(p) => format!("{host}:{p}"),
             None => host.to_owned(),
         };
-        // One probe per desync direction; the evidence fields do not carry
-        // the variant, so the first proof wins and we stop there.
-        for request in [
-            smuggle_request(&authority, &path),
-            te_cl_request(&authority, &path),
-        ] {
-            let outcome = match probe(host, port, _client, &request, self.read_timeout).await {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    self.coverage
-                        .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
-                    let _ = check.finish(riftlock_core::CheckState::Inconclusive);
-                    return Err(error);
-                }
-            };
-            if outcome == ProbeOutcome::Failed {
+        // Send both CL.TE and TE.CL probes. A confirmed finding requires
+        // either:
+        //   (a) a leaked second HTTP response inside the first response body, or
+        //   (b) a differential hang/response between CL.TE and TE.CL proving
+        //       the server parsed the request boundary differently.
+        // Tolerating malformed headers or returning a 400/501 mentioning the
+        // conflicting headers is NOT smuggling proof.
+        let cl_te_req = smuggle_request(&authority, &path);
+        let cl_te_outcome = match probe(host, port, _client, &cl_te_req, self.read_timeout).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
                 self.coverage
                     .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
                 let _ = check.finish(riftlock_core::CheckState::Inconclusive);
-                return Ok(Vec::new());
+                return Err(error);
             }
-            let smuggled = match &outcome {
-                ProbeOutcome::Hang => true,
-                ProbeOutcome::Response(resp) => is_smuggling_response(resp),
-                ProbeOutcome::Closed | ProbeOutcome::Failed => false,
-            };
-            if smuggled {
-                self.coverage
-                    .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Tested);
-                let _ = check.finish(riftlock_core::CheckState::Completed);
-                return Ok(vec![ProofGate::admit(Evidence::HttpSmuggling {
-                    endpoint: url.to_string(),
-                    method: "POST".to_owned(),
-                })?]);
-            }
+        };
+        if cl_te_outcome == ProbeOutcome::Failed {
+            self.coverage
+                .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
+            let _ = check.finish(riftlock_core::CheckState::Inconclusive);
+            return Ok(Vec::new());
         }
+        if matches!(&cl_te_outcome, ProbeOutcome::Response(resp) if has_leaked_second_response(resp))
+        {
+            self.coverage
+                .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Tested);
+            let _ = check.finish(riftlock_core::CheckState::Completed);
+            return Ok(vec![ProofGate::admit(Evidence::HttpSmuggling {
+                endpoint: url.to_string(),
+                method: "POST".to_owned(),
+            })?]);
+        }
+
+        let te_cl_req = te_cl_request(&authority, &path);
+        let te_cl_outcome = match probe(host, port, _client, &te_cl_req, self.read_timeout).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.coverage
+                    .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
+                let _ = check.finish(riftlock_core::CheckState::Inconclusive);
+                return Err(error);
+            }
+        };
+        if te_cl_outcome == ProbeOutcome::Failed {
+            self.coverage
+                .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Failed);
+            let _ = check.finish(riftlock_core::CheckState::Inconclusive);
+            return Ok(Vec::new());
+        }
+
+        let leaked = matches!(
+            &te_cl_outcome,
+            ProbeOutcome::Response(resp) if has_leaked_second_response(resp)
+        );
+        let smuggled = leaked || has_differential_desync(&cl_te_outcome, &te_cl_outcome);
         self.coverage
             .endpoint_at(url.as_str(), riftlock_core::EndpointOutcome::Tested);
         let _ = check.finish(riftlock_core::CheckState::Completed);
+        if smuggled {
+            return Ok(vec![ProofGate::admit(Evidence::HttpSmuggling {
+                endpoint: url.to_string(),
+                method: "POST".to_owned(),
+            })?]);
+        }
         Ok(Vec::new())
     }
 }
@@ -245,15 +298,15 @@ impl Scanner for SmugglingScanner {
 mod tests {
     use super::*;
 
-    /// A raw TCP test server: reads the request, then either stays silent
-    /// (hang), closes, or answers with `response`.
+    /// A raw TCP test server: accepts connections, reads each request, then
+    /// either stays silent (hang), closes, or answers with `response`.
     async fn spawn_server(response: Option<&'static [u8]>) -> Url {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 2048];
                 let _ = socket.read(&mut buf).await;
                 match response {
@@ -287,43 +340,51 @@ mod tests {
     }
 
     #[test]
-    fn response_proof_only_when_status_references_the_conflict() {
-        let proving =
+    fn leaked_second_response_detection() {
+        let leaked = b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        assert!(has_leaked_second_response(leaked));
+
+        let leaked_after_body =
+            b"HTTP/1.1 200 OK\r\n\r\nhello\r\nHTTP/1.0 403 Forbidden\r\n\r\n";
+        assert!(has_leaked_second_response(leaked_after_body));
+
+        // 400/501 mentioning conflicting headers is NOT a leaked second response.
+        assert!(!has_leaked_second_response(
             b"HTTP/1.1 400 Bad Request\r\n\r\nboth Content-Length and Transfer-Encoding given"
-                .as_slice();
-        assert!(is_smuggling_response(proving));
-        // Generic 400 without a header reference: checked negative.
-        assert!(!is_smuggling_response(
+        ));
+        assert!(!has_leaked_second_response(
+            b"HTTP/1.1 501 Not Implemented\r\n\r\nTransfer-Encoding unsupported"
+        ));
+        // Generic 200 / 400 / garbage are not leaked responses.
+        assert!(!has_leaked_second_response(b"HTTP/1.1 200 OK\r\n\r\nok"));
+        assert!(!has_leaked_second_response(
             b"HTTP/1.1 400 Bad Request\r\n\r\nbad request"
         ));
-        // Any other status: checked negative.
-        assert!(!is_smuggling_response(b"HTTP/1.1 200 OK\r\n\r\nok"));
-        assert!(!is_smuggling_response(b"garbage"));
+        assert!(!has_leaked_second_response(b"garbage"));
     }
 
     #[tokio::test]
-    async fn scan_proves_hang_on_conflicting_framing() {
-        // Vulnerable front-end: waits on the Content-Length framing that
-        // never completes — the probe times out.
-        let url = spawn_server(None).await;
+    async fn server_tolerating_malformed_headers_without_desync_emits_no_smuggling() {
+        // Server accepts both malformed framing requests and replies 200 OK
+        // without any desync — must NOT emit CRITICAL HttpSmuggling.
+        let url = spawn_server(Some(b"HTTP/1.1 200 OK\r\n\r\nok")).await;
         let guard = ScopeGuard::new_lab(&[url.as_str()]).expect("guard");
+        let coverage = Coverage::default();
         let scanner = SmugglingScanner {
             read_timeout: Duration::from_millis(100),
-            ..Default::default()
+            coverage: coverage.clone(),
         };
         let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
-        assert_eq!(findings.len(), 1);
-        assert!(matches!(
-            findings[0].evidence(),
-            Evidence::HttpSmuggling { endpoint, method }
-                if endpoint == url.as_str() && method == "POST"
-        ));
+        assert!(findings.is_empty());
+        assert_eq!(coverage.snapshot(1).vulnerability_checks_attempted, 1);
     }
 
     #[tokio::test]
-    async fn scan_proves_400_referencing_conflict() {
+    async fn server_rejecting_conflicting_headers_with_400_emits_no_smuggling() {
+        // A 400/501 referencing Content-Length or Transfer-Encoding proves
+        // the server caught the conflict, not that it desynced.
         let url = spawn_server(Some(
             b"HTTP/1.1 400 Bad Request\r\n\r\nTransfer-Encoding and Content-Length conflict",
         ))
@@ -336,7 +397,48 @@ mod tests {
         let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
             .await
             .expect("scan");
+        assert!(findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uniform_hang_on_both_probes_is_not_smuggling_proof() {
+        // Hanging identically on both CL.TE and TE.CL does not prove
+        // differential request-boundary parsing.
+        let url = spawn_server(None).await;
+        let guard = ScopeGuard::new_lab(&[url.as_str()]).expect("guard");
+        let scanner = SmugglingScanner {
+            read_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
+            .await
+            .expect("scan");
+        assert!(findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn leaked_second_response_emits_confirmed_smuggling() {
+        let url = spawn_server(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\nok\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        ))
+        .await;
+        let guard = ScopeGuard::new_lab(&[url.as_str()]).expect("guard");
+        let coverage = Coverage::default();
+        let scanner = SmugglingScanner {
+            read_timeout: Duration::from_millis(100),
+            coverage: coverage.clone(),
+        };
+        let findings = Scanner::scan(&scanner, &url, &Client::new_lab(), &guard, false)
+            .await
+            .expect("scan");
         assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].confidence(), riftlock_core::Confidence::Confirmed);
+        assert!(matches!(
+            findings[0].evidence(),
+            Evidence::HttpSmuggling { endpoint, method }
+                if endpoint == url.as_str() && method == "POST"
+        ));
+        assert!(coverage.snapshot(1).vulnerability_checks_attempted >= 1);
     }
 
     #[tokio::test]

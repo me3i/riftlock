@@ -1,12 +1,13 @@
 //! SARIF 2.1.0 export for findings.
 
-use riftlock_core::{Evidence, Finding};
+use riftlock_core::Finding;
 use serde_sarif::sarif;
 
-/// SARIF level derived from the single authoritative severity tier.
+/// SARIF level derived from the single authoritative severity tier
+/// (including effective confidence via `severity_for`).
 /// Critical/High → error, Medium → warning, Low/Info → note.
-fn level(evidence: &Evidence) -> &'static str {
-    riftlock_core::severity_of(evidence).sarif_level()
+fn level(finding: &Finding) -> &'static str {
+    riftlock_core::severity_for(finding.evidence(), finding.confidence()).sarif_level()
 }
 
 use crate::{details, rule_id};
@@ -36,7 +37,7 @@ pub fn to_sarif(findings: &[Finding]) -> String {
         results.push(
             sarif::Result::builder()
                 .rule_id(id)
-                .level(match level(evidence) {
+                .level(match level(finding) {
                     "error" => sarif::ResultLevel::Error,
                     "warning" => sarif::ResultLevel::Warning,
                     _ => sarif::ResultLevel::Note,
@@ -82,7 +83,7 @@ pub fn to_sarif_with_status(findings: &[Finding], status: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riftlock_core::ProofGate;
+    use riftlock_core::{Evidence, ProofGate};
 
     fn make(evidence: Evidence) -> Finding {
         ProofGate::admit(evidence).expect("admitted")
@@ -114,6 +115,30 @@ mod tests {
         assert_eq!(results[0]["level"], "error");
         // Differential is High in the shared mapping, so SARIF level is error.
         assert_eq!(results[1]["level"], "error");
+    }
+
+    #[test]
+    fn sarif_uses_severity_for_and_effective_confidence() {
+        let findings = vec![
+            make(Evidence::SensitiveDataExposure {
+                url: "https://x/api/config".into(),
+                data_type: "stripe_secret_key".into(),
+            }),
+            make(Evidence::SensitiveDataExposure {
+                url: "https://x/assets/app.js".into(),
+                data_type: "google_api_key".into(),
+            }),
+        ];
+        let v: serde_json::Value = serde_json::from_str(&to_sarif(&findings)).expect("json");
+        let results = v["runs"][0]["results"].as_array().expect("results");
+        assert_eq!(results[0]["level"], "error");
+        let msg0: serde_json::Value =
+            serde_json::from_str(results[0]["message"]["text"].as_str().expect("text"))
+                .expect("details json");
+        assert_eq!(msg0["confidence"], "confirmed");
+        assert_eq!(msg0["provenance"], "passive_observation");
+        // google_api_key on a static JS bundle is Medium via severity_for → SARIF warning.
+        assert_eq!(results[1]["level"], "warning");
     }
 
     #[test]

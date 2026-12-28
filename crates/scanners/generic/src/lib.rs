@@ -888,15 +888,22 @@ fn emit_unique(
     Ok(())
 }
 
-/// Live Stripe secret keys: `sk_live_` plus 24+ alphanumeric chars.
+/// Live or test Stripe secret keys: `sk_live_` or `sk_test_` plus 24+ alphanumeric chars.
 static STRIPE_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"sk_live_[0-9A-Za-z]{24}").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"sk_(?:live|test)_[0-9A-Za-z]{24}").expect("static regex"));
 /// Google API keys: `AIza` plus 35 chars of the key alphabet.
 static GOOGLE_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"AIza[0-9A-Za-z\-_]{35}").expect("static regex"));
-/// AWS access key ids: `AKIA` plus 16 uppercase alphanumerics.
+/// AWS access key ids: `AKIA` or `ASIA` plus 16 uppercase alphanumerics.
 static AWS_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"AKIA[0-9A-Z]{16}").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?:AKIA|ASIA)[0-9A-Z]{16}").expect("static regex"));
+/// GitHub personal access tokens (`ghp_` or `github_pat_`).
+static GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:ghp_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{22,})").expect("static regex")
+});
+/// Slack tokens (`xox[baprs]-...`).
+static SLACK_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"xox[baprs]-[0-9A-Za-z-]{10,}").expect("static regex"));
 /// US SSN with strict non-digit boundaries on both sides.
 static SSN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\A|[^\d])\d{3}-\d{2}-\d{4}(?:[^\d]|\z)").expect("static regex")
@@ -943,6 +950,72 @@ fn looks_random(value: &str) -> bool {
         && value.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+/// Extract the lowercase path component of a URL (stripping scheme/host, query,
+/// fragment, and trailing slash except for root `/`).
+fn url_path_lower(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let path = if let Ok(parsed) = Url::parse(without_query) {
+        parsed.path().to_ascii_lowercase()
+    } else {
+        without_query.to_ascii_lowercase()
+    };
+    if path.len() > 1 {
+        path.trim_end_matches('/').to_owned()
+    } else {
+        path
+    }
+}
+
+/// Whether `url` or `body` represents a server info disclosure page
+/// (phpinfo / info.php / server-status / server-info).
+fn is_server_info_page(url: &str, body: &str) -> bool {
+    let path = url_path_lower(url);
+    let info_url = path.ends_with("/phpinfo.php")
+        || path.ends_with("/info.php")
+        || path.ends_with("/server-status")
+        || path.ends_with("/server-info");
+    info_url || body.contains("PHP Version")
+}
+
+/// URL patterns that legitimately contain high-entropy non-secrets (CSRF
+/// tokens, auth/token endpoints, documentation, API specs, server info pages).
+/// Specific known secret formats still fire on these URLs.
+fn is_high_entropy_suppressed_url(url: &str, body: &str) -> bool {
+    if is_server_info_page(url, body) {
+        return true;
+    }
+    let path = url_path_lower(url);
+    const EXACT_PATHS: &[&str] = &[
+        "/forgot-password",
+        "/reset-password",
+        "/login",
+        "/signup",
+        "/register",
+        "/token",
+        "/api/token",
+        "/auth/token",
+        "/oauth/token",
+        "/oidc-client",
+        "/learn",
+        "/docs",
+        "/help",
+        "/tutorial",
+        "/blog",
+        "/about",
+        "/faq",
+        "/swagger",
+        "/swagger-json",
+        "/openapi.json",
+        "/api-docs",
+    ];
+    if EXACT_PATHS.iter().any(|p| path == *p) {
+        return true;
+    }
+    const PREFIX_PATHS: &[&str] = &["/api/auth/", "/learn/", "/docs/", "/blog/"];
+    PREFIX_PATHS.iter().any(|p| path.starts_with(p))
+}
+
 /// Scan one fetched body for live secrets and sensitive JWT claims: the
 /// exact secret pattern or a decoded sensitive claim is the proof, never a
 /// keyword heuristic. Dedup per (url, data_type) / (url, issue) through the
@@ -958,10 +1031,28 @@ pub fn scan_secrets(
     findings: &mut Vec<Finding>,
     seen: &mut HashSet<(String, String, &'static str)>,
 ) -> Result<(), ScanError> {
+    let server_info = is_server_info_page(url, body);
+    if server_info {
+        emit_unique(
+            findings,
+            seen,
+            "SourceDisclosure",
+            url,
+            "server_info",
+            Evidence::SourceDisclosure {
+                url: url.to_owned(),
+                kind: riftlock_core::SourceKind::Backup,
+            },
+        )?;
+    }
+
+    // Known secret formats always fire regardless of URL suppression.
     for (data_type, re) in [
         ("stripe_secret_key", &*STRIPE_KEY),
         ("google_api_key", &*GOOGLE_KEY),
         ("aws_access_key_id", &*AWS_KEY),
+        ("github_token", &*GITHUB_TOKEN),
+        ("slack_token", &*SLACK_TOKEN),
         ("ssn", &*SSN),
         ("private_key", &*PRIVATE_KEY),
     ] {
@@ -979,33 +1070,37 @@ pub fn scan_secrets(
             )?;
         }
     }
-    for capture in KEY_VALUE_SECRET.captures_iter(body) {
-        let data_type = capture
-            .get(1)
-            .expect("capture group")
-            .as_str()
-            .to_ascii_lowercase();
-        emit_unique(
-            findings,
-            seen,
-            "SensitiveDataExposure",
-            url,
-            &data_type,
-            Evidence::SensitiveDataExposure {
-                url: url.to_owned(),
-                data_type: data_type.clone(),
-            },
-        )?;
+    if !server_info {
+        for capture in KEY_VALUE_SECRET.captures_iter(body) {
+            let data_type = capture
+                .get(1)
+                .expect("capture group")
+                .as_str()
+                .to_ascii_lowercase();
+            emit_unique(
+                findings,
+                seen,
+                "SensitiveDataExposure",
+                url,
+                &data_type,
+                Evidence::SensitiveDataExposure {
+                    url: url.to_owned(),
+                    data_type: data_type.clone(),
+                },
+            )?;
+        }
     }
-    if SECRET_TOKEN.find_iter(body).any(|token| {
-        let value = token.as_str();
-        let line_start = body[..token.start()].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = body[token.end()..]
-            .find('\n')
-            .map_or(body.len(), |i| token.end() + i);
-        (SECRET_CONTEXT.is_match(url) || SECRET_CONTEXT.is_match(&body[line_start..line_end]))
-            && looks_random(value)
-    }) {
+    if !is_high_entropy_suppressed_url(url, body)
+        && SECRET_TOKEN.find_iter(body).any(|token| {
+            let value = token.as_str();
+            let line_start = body[..token.start()].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = body[token.end()..]
+                .find('\n')
+                .map_or(body.len(), |i| token.end() + i);
+            (SECRET_CONTEXT.is_match(url) || SECRET_CONTEXT.is_match(&body[line_start..line_end]))
+                && looks_random(value)
+        })
+    {
         emit_unique(
             findings,
             seen,
@@ -6627,5 +6722,117 @@ mod tests {
         let mut seen = HashSet::new();
         admit_redirect(&mut findings, &mut seen, "url", &p, &probe).expect("no proof");
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn percent_encoded_xss_payload_does_not_emit_reflected_xss() {
+        let escaped = "<html><body>%3Cscript%3Ealert(1)%3C%2Fscript%3E</body></html>";
+        assert!(xss_proof(escaped, XSS_PAYLOAD, "<html><body></body></html>", "text/html").is_none());
+        assert!(!reflected_raw(
+            escaped,
+            XSS_PAYLOAD,
+            "<html><body></body></html>",
+            "text/html"
+        ));
+    }
+
+    #[test]
+    fn literal_xss_payload_emits_reflected_xss_confirmed() {
+        let reflected = "<html><body><script>alert(1)</script></body></html>";
+        assert!(matches!(
+            xss_proof(
+                reflected,
+                XSS_PAYLOAD,
+                "<html><body></body></html>",
+                "text/html"
+            ),
+            Some(Proof::Xss)
+        ));
+    }
+
+    #[test]
+    fn form_page_with_hidden_csrf_token_does_not_emit_high_entropy_secret() {
+        let body = r#"<form><input type="hidden" name="csrf_token" value="aB3xY9zQ2mK7pL4wN8vR5tC1"></form>"#;
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://dvaib.com/forgot-password",
+            body,
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        assert!(
+            !findings.iter().any(|f| matches!(
+                f.evidence(),
+                Evidence::SensitiveDataExposure { data_type, .. } if data_type == "high_entropy_secret"
+            )),
+            "expected no high_entropy_secret on /forgot-password, got {findings:?}"
+        );
+    }
+
+    #[test]
+    fn stripe_secret_key_emits_confirmed_even_on_suppressed_url() {
+        let stripe_key = ["sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUvWx"].concat();
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://example.test/docs/getting-started",
+            &format!("const key = '{stripe_key}';"),
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        let found = findings.iter().find(|f| matches!(
+            f.evidence(),
+            Evidence::SensitiveDataExposure { data_type, .. } if data_type == "stripe_secret_key"
+        ));
+        let finding = found.expect("stripe_secret_key must be detected even on /docs/*");
+        assert_eq!(
+            riftlock_core::effective_confidence(finding.evidence(), finding.confidence()),
+            riftlock_core::Confidence::Confirmed
+        );
+    }
+
+    #[test]
+    fn generic_high_entropy_on_api_token_is_suppressed() {
+        let body = r#"{"access_token":"b7Qm2Xz9Lp4Vt8Rw3Nc6Kd1Hs5Jg0Fa"}"#;
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://vulnapi.testinvicti.com/api/token",
+            body,
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        assert!(
+            !findings.iter().any(|f| matches!(
+                f.evidence(),
+                Evidence::SensitiveDataExposure { data_type, .. } if data_type == "high_entropy_secret"
+            )),
+            "expected no high_entropy_secret on /api/token, got {findings:?}"
+        );
+    }
+
+    #[test]
+    fn phpinfo_reclassified_to_source_disclosure_and_skips_high_entropy() {
+        let body = "<html><title>phpinfo()</title><body>PHP Version 8.2.0<br>token=b7Qm2Xz9Lp4Vt8Rw3Nc6Kd1Hs5Jg0Fa</body></html>";
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        scan_secrets(
+            "https://pentest-ground.com/phpinfo.php",
+            body,
+            &mut findings,
+            &mut seen,
+        )
+        .expect("scan");
+        assert!(findings
+            .iter()
+            .any(|f| matches!(f.evidence(), Evidence::SourceDisclosure { .. })));
+        assert!(!findings.iter().any(|f| matches!(
+            f.evidence(),
+            Evidence::SensitiveDataExposure { data_type, .. } if data_type == "high_entropy_secret"
+        )));
     }
 }

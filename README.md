@@ -76,11 +76,11 @@ Everything in normal, plus a crawl and these checks:
 - **SQL injection** — error- and boolean-based; time-based only on ID-shaped parameters that do not reflect the probe
 - **Injection and traversal** — reflected XSS, SSTI, path traversal/LFI, SSRF, open redirect, command injection (proven by real command output)
 - **CSRF** — token presence on discovered forms
-- **Source and secret disclosure** — `.git`, `.env`, backups, source maps, dependency manifests and known-vulnerable pins, plus exposed credentials such as PEM private keys, JWTs and provider API keys
+- **Source and secret disclosure** — `.git`, `.env`, backups, source maps, server-info pages (e.g. `phpinfo.php`), dependency manifests and known-vulnerable pins, plus exposed credentials such as PEM private keys, JWTs, Stripe (`sk_live_`/`sk_test_`), AWS (`AKIA`/`ASIA`), GitHub (`ghp_`/`github_pat_`), Slack (`xox[baprs]-`), Google (`AIza*`), and SSNs. Known secret formats stay `Confirmed` even on passively observed pages; generic high-entropy detection suppresses non-secret auth/form, docs, API spec, and server-info routes
 - **Authorization bypass** — path normalization, JWT `alg:none`, OAuth open redirect/missing `state`, signed-URL tampering, cache deception, SSE and WebSocket auth desync
 - **Unauthenticated reads** — Supabase, Firebase, Appwrite and OpenAPI endpoints
 - **Client-side analysis** — DOM XSS sinks, `postMessage` handlers, secrets in web storage, SPA taint analysis
-- **HTTP request smuggling** — raw framing probes
+- **HTTP request smuggling** — CL.TE and TE.CL raw framing probes; findings require desync proof (leaked second HTTP response or differential hang/response), never header tolerance alone
 
 ### `--godmode` — authorized write probes
 
@@ -137,13 +137,15 @@ wordlist = "./parameters.txt"
 discovery_budget = 300    # seconds
 ```
 
-Use `--config PATH` to load another config file. `--wordlist PATH` supplies endpoint parameter names, one per line (`#` begins a comment); otherwise the built-in list is used. `--discovery-budget SECONDS` changes only the discovery wall-clock budget, not request timeouts, scope, or rate limits. Interrupted scans print a scan ID and save a checkpoint; resume with `riftlock scan --resume SCAN_ID`. Checkpoints may contain target, scope, and scan state, so handle them as sensitive data.
+Use `--config PATH` to load another config file. `--wordlist PATH` supplies endpoint parameter names, one per line (`#` begins a comment); otherwise the built-in list is used. `--discovery-budget SECONDS` changes only the discovery wall-clock budget, not request timeouts, scope, or rate limits. Interrupted scans print a scan ID and save a checkpoint (v3); resume with `riftlock scan --resume SCAN_ID`. Scans that abort before discovery completes are marked aborted, and `--resume` refuses them with an actionable error instead of silently re-scanning from scratch. Checkpoints may contain target, scope, and scan state, so handle them as sensitive data.
 
 Session-based checks (login matrix, BOLA/IDOR, race, cache deception) read tokens from `RIFTLOCK_SESSION_GUEST`, `RIFTLOCK_SESSION_USER_A`, `RIFTLOCK_SESSION_USER_B` and `RIFTLOCK_SESSION_ADMIN`; the login matrix also uses `RIFTLOCK_USER_A_EMAIL` and `RIFTLOCK_USER_A_PASS`. Without credentials those checks skip cleanly.
 
 ## Reports and exit status
 
 Supported `--format` values are `human` (default), `json`, `ndjson`, `sarif`, `html`, `markdown` (`md` alias), and `pdf`. JSON is one array; NDJSON is one object per line. Completed scans save a self-contained HTML report alongside the selected format, except when `html` is itself the primary report. For HTML output, `--output` sets the path; if omitted, Riftlock chooses a timestamped filename in the current directory. For other formats, `--output` writes the primary report to the chosen path. With `--format human`, `--output` instead saves a SARIF report. PDF requires `--output`.
+
+Severity and effective confidence come from a single source of truth (`severity_for` / `effective_confidence`) across terminal, HTML, JSON, NDJSON, and SARIF output: specific secret formats are `Confirmed` even when passively observed, while generic high-entropy matches stay `Potential` (and downgrade to `Medium` on static JS/map assets). Urgent findings group by `(rule_id, data_type)` for `SensitiveDataExposure` and by `(rule_id, root_endpoint)` for endpoint-scoped findings, and non-urgent groups expose the exact issue or observation label (plus a `See also` note when CORS wildcard and insecure cookies appear together, and end-of-life upgrade wording for `TechFingerprint`).
 
 `--show-secrets` can reveal full credential values only in interactive human terminal output; avoid it on shared terminals.
 

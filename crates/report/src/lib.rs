@@ -28,7 +28,7 @@ pub use riftlock_core::CoverageSnapshot as ScanCoverage;
 pub fn finding_details(finding: &Finding) -> serde_json::Value {
     serde_json::json!({
         "evidence": finding.evidence(),
-        "confidence": finding.confidence(),
+        "confidence": riftlock_core::effective_confidence(finding.evidence(), finding.confidence()),
         "scanner": finding.scanner(),
         "provenance": finding.evidence().provenance(),
     })
@@ -157,6 +157,53 @@ pub fn scanner_label(finding: &Finding) -> &str {
     finding.scanner().unwrap_or("unknown")
 }
 
+/// Extract the first path segment (e.g. `/login` for `https://x/login/0`), or
+/// `/` for the root path. Used to group endpoint-scoped urgent findings.
+fn root_endpoint(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let path = if let Some(rest) = without_query.strip_prefix("http://").or_else(|| without_query.strip_prefix("https://")) {
+        rest.find('/').map_or("/", |idx| &rest[idx..])
+    } else {
+        without_query
+    };
+    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    if first.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{first}")
+    }
+}
+
+/// Shared urgent issue group label used by both `summarize()` and terminal
+/// rendering so group counts never drift between formats.
+#[must_use]
+pub fn urgent_group_label(finding: &Finding) -> String {
+    let variant = rule_id(finding.evidence());
+    let base = plain_title(variant);
+    let effective = riftlock_core::effective_confidence(finding.evidence(), finding.confidence());
+    match finding.evidence() {
+        Evidence::SensitiveDataExposure { data_type, .. } => {
+            let label = format!("{base}: {data_type}");
+            if effective == Confidence::Potential {
+                format!("[HIGH] {label} (needs verification)")
+            } else {
+                label
+            }
+        }
+        Evidence::HttpSmuggling { endpoint, .. }
+        | Evidence::AuthBypass { endpoint, .. }
+        | Evidence::BusinessLogicBypass { endpoint, .. }
+        | Evidence::CacheDeception { endpoint, .. }
+        | Evidence::PathNormalizationBypass { path: endpoint, .. }
+        | Evidence::SsrF { endpoint, .. }
+        | Evidence::JwtVulnerability { endpoint, .. } => {
+            format!("{base} ({})", root_endpoint(endpoint))
+        }
+        _ => base,
+    }
+}
+
 /// Build the shared finding summary without any presentation formatting.
 #[must_use]
 pub fn summarize(findings: &[Finding]) -> ReportSummary {
@@ -165,17 +212,12 @@ pub fn summarize(findings: &[Finding]) -> ReportSummary {
     let mut urgent_count = 0usize;
     let mut has_potential = false;
     for finding in findings {
-        has_potential |= finding.confidence() == Confidence::Potential;
+        let effective =
+            riftlock_core::effective_confidence(finding.evidence(), finding.confidence());
+        has_potential |= effective == Confidence::Potential;
         if is_urgent_finding(finding) {
             urgent_count += 1;
-            let variant = rule_id(finding.evidence());
-            let mut label = plain_title(variant);
-            if finding.confidence() == Confidence::Potential
-                && matches!(finding.evidence(), Evidence::SensitiveDataExposure { .. })
-            {
-                label = format!("[HIGH] {label} (needs verification)");
-            }
-            urgent_groups.insert(label);
+            urgent_groups.insert(urgent_group_label(finding));
             continue;
         }
         let variant = rule_id(finding.evidence());
@@ -259,6 +301,7 @@ pub fn follow_up_title(evidence: &Evidence, variant: &str) -> String {
         if issue.starts_with("cors_") {
             return "CORS allows too many origins".into();
         }
+        return format!("Configuration issue: {issue}");
     }
 
     match evidence {
@@ -268,12 +311,11 @@ pub fn follow_up_title(evidence: &Evidence, variant: &str) -> String {
         } => "Source code artifacts are public".into(),
         Evidence::DnsMisconfiguration { .. } => "Server details are publicly visible".into(),
         _ => match variant {
-            "SecurityMisconfiguration" => "Minor configuration issue".into(),
             "SensitivePathDisclosed" => "Sensitive paths are publicly visible".into(),
             "SpaEndpoint" => "API paths need access review".into(),
             "TechFingerprint" => "Server software details are visible".into(),
             "CsrfMissingToken" => "Forms are missing a confirmation check".into(),
-            _ => "Minor configuration issue".into(),
+            other => format!("Observation: {other}"),
         },
     }
 }
@@ -285,7 +327,7 @@ pub fn follow_up_effect(variant: &str) -> &'static str {
         "SecurityMisconfiguration" => "Some browser protections may be missing or weak.",
         "SensitivePathDisclosed" => "These paths may reveal information about the site.",
         "SpaEndpoint" => "These API paths may need a closer access check.",
-        "TechFingerprint" => "Older software versions may have known weaknesses.",
+        "TechFingerprint" => "Older software versions may have known weaknesses — recommend upgrade if this version is end-of-life.",
         "CsrfMissingToken" => "A form may need an extra check before it makes changes.",
         "DnsMisconfiguration" => "These records may reveal details about your infrastructure.",
         _ => "This item was noticed during the scan and may be worth reviewing.",

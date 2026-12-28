@@ -1254,6 +1254,9 @@ async fn run_scanners(
             Ok(Ok(results)) => results,
             Ok(Err(error)) => {
                 let detail = discovery_failure_detail(&error);
+                if let Some(ck) = checkpoint.as_deref_mut() {
+                    ck.mark_aborted(&detail);
+                }
                 riftlock_core::logln!("[x] Target unreachable ({detail}). Aborting scan.");
                 return Err(if matches!(error, ScanError::Scope(_)) {
                     EXIT_SCOPE
@@ -1262,6 +1265,9 @@ async fn run_scanners(
                 });
             }
             Err(_) => {
+                if let Some(ck) = checkpoint.as_deref_mut() {
+                    ck.mark_aborted(&format!("discovery exceeded {:?}", discovery_budget));
+                }
                 riftlock_core::logln!(
                     "[x] Target unreachable (discovery exceeded {:?}). Aborting scan.",
                     discovery_budget
@@ -1286,6 +1292,9 @@ async fn run_scanners(
     // least one endpoint keeps scanning normally.
     if endpoints.is_empty() && discovery_error.is_some() {
         let detail = discovery_error.as_deref().unwrap_or("discovery failed");
+        if let Some(ck) = checkpoint.as_deref_mut() {
+            ck.mark_aborted(detail);
+        }
         riftlock_core::logln!("[x] Target unreachable ({detail}). Aborting scan.");
         return Err(EXIT_ERROR);
     }
