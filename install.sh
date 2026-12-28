@@ -36,6 +36,7 @@ banner() {
   [[ "$TTY" == 1 ]] || return 0
   local width=24 i j row
   printf '\n  %sR I F T L O C K%s\n' "$C_RED" "$C_RESET"
+  printf '  %sRiftlock by me3i%s\n' "$C_DIM" "$C_RESET"
   printf '  %sfind the gap · prove the exposure%s\n' "$C_DIM" "$C_RESET"
   for ((i = 0; i < width; i++)); do
     row=
