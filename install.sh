@@ -7,10 +7,11 @@ INSTALL_DIR="${RIFTLOCK_INSTALL_DIR:-/usr/local/bin}"
 # Colour and motion only when stdout is a terminal; piped logs stay plain.
 if [[ -t 1 ]]; then
   TTY=1
-  C_RED=$'\033[1;38;5;196m'; C_GREEN=$'\033[1;32m'; C_YELLOW=$'\033[1;33m'
+  C_RED=$'\033[1;38;5;196m'; C_GREEN=$'\033[1;38;2;57;255;20m'; C_YELLOW=$'\033[1;33m'
+  C_CYAN=$'\033[1;36m'; C_PINK=$'\033[1;38;2;255;105;180m'
   C_DIM=$'\033[2m'; C_RESET=$'\033[0m'
 else
-  TTY=0; C_RED=; C_GREEN=; C_YELLOW=; C_DIM=; C_RESET=
+  TTY=0; C_RED=; C_GREEN=; C_YELLOW=; C_CYAN=; C_PINK=; C_DIM=; C_RESET=
 fi
 
 info() { printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
@@ -31,48 +32,85 @@ download() { # download <url> <output>
   fi
 }
 
-# One-shot wordmark with a scan sweep that settles into a divider.
+# One-shot wordmark with a neon Pac-Man + rocket sweep that settles into a divider.
 banner() {
   [[ "$TTY" == 1 ]] || return 0
-  local width=24 i j row
-  printf '\n  %sR I F T L O C K%s\n' "$C_RED" "$C_RESET"
-  printf '  %sRiftlock by me3i%s\n' "$C_DIM" "$C_RESET"
+  local width=34 i j row pac rocket ghost
+  printf '\n  %s█▀█ █ █▀▀ ▀█▀ █   █▀█ █▀▀ █▄▀%s\n' "$C_GREEN" "$C_RESET"
+  printf '  %s█▀▄ █ █▀   █  █   █ █ █   █▀▄%s\n' "$C_GREEN" "$C_RESET"
+  printf '  %s▀ ▀ ▀ ▀    ▀  ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀%s  by me3i\n' "$C_GREEN" "$C_RESET"
   printf '  %sfind the gap · prove the exposure%s\n' "$C_DIM" "$C_RESET"
   for ((i = 0; i < width; i++)); do
     row=
+    if ((i % 2 == 0)); then pac='C'; rocket='~=>*'; ghost='m'; else pac='o'; rocket='-=>>'; ghost='w'; fi
     for ((j = 0; j < width; j++)); do
-      if ((j == i)); then row+='▰'; else row+='▱'; fi
+      if ((j == i)); then
+        row+="${C_YELLOW}${pac}${C_RESET}"
+      elif ((j == i + 4)); then
+        row+="${C_PINK}${ghost}${C_RESET}"
+      elif ((j >= i - 4 && j < i)); then
+        local ridx=$((j - (i - 4)))
+        row+="${C_CYAN}${rocket:$ridx:1}${C_RESET}"
+      elif ((j < i - 4)); then
+        row+="${C_GREEN}█${C_RESET}"
+      else
+        row+="${C_DIM}·${C_RESET}"
+      fi
     done
-    printf '\r  %s%s%s' "$C_RED" "$row" "$C_RESET"
-    sleep 0.02
+    printf '\r  ▕%s▏' "$row"
+    sleep 0.025
   done
-  printf '\r  %s' "$C_DIM"
-  for ((j = 0; j < width; j++)); do printf '─'; done
+  printf '\r  %s' "$C_GREEN"
+  for ((j = 0; j < width + 2; j++)); do printf '─'; done
   printf '%s\n\n' "$C_RESET"
 }
 
-# One line, redrawn in place: bar + percent + MB when the size is known.
+# One line, redrawn in place: neon bar + Pac-Man & rocket animation + percent + MB.
 bar_line() { # <bytes-done> <bytes-total; 0 = unknown>
-  local done=$1 total=$2 width=24 fill=0 pct i line= spin_i=${SPIN_I:-0}
+  local done=$1 total=$2 width=32 fill=0 pct=0 i line= tick=${ANIM_TICK:-0}
   if ((total > 0)); then
     pct=$((done * 100 / total)); ((pct > 100)) && pct=100
     fill=$((pct * width / 100))
   fi
+  ANIM_TICK=$((tick + 1))
+
+  local pac='C' rocket='~=>*' ghost='m' gcol="$C_CYAN"
+  (( (tick / 2) % 2 == 1 )) && { pac='o'; rocket='-=>>'; }
+  (( (tick / 3) % 2 == 1 )) && ghost='w'
+  (( (tick / 6) % 2 == 1 )) && gcol="$C_PINK"
+
+  local rem=$((width - fill))
+  local pac_pos=-1
+  if ((rem > 0)); then
+    pac_pos=$((fill + (tick % rem)))
+  fi
+
   for ((i = 0; i < width; i++)); do
-    if ((i < fill)); then line+='▰'; else line+='▱'; fi
+    if ((i < fill)); then
+      line+="${C_GREEN}█${C_RESET}"
+    elif ((pac_pos >= 0 && i == pac_pos)); then
+      line+="${C_YELLOW}${pac}${C_RESET}"
+    elif ((pac_pos >= 0 && i == pac_pos + 4 && i < width)); then
+      line+="${gcol}${ghost}${C_RESET}"
+    elif ((pac_pos >= 0 && i >= pac_pos - 4 && i < pac_pos && i >= fill)); then
+      local ridx=$((i - (pac_pos - 4)))
+      line+="${C_CYAN}${rocket:$ridx:1}${C_RESET}"
+    else
+      line+="${C_DIM}·${C_RESET}"
+    fi
   done
+
   if ((total > 0)); then
-    printf '\r  %s%s%s %3d%%  %s%d.%d / %d.%d MB%s\033[K' \
-      "$C_RED" "$line" "$C_RESET" "$pct" "$C_DIM" \
+    printf '\r  ▕%s▏ %3d%%  %s%d.%d / %d.%d MB%s\033[K' \
+      "$line" "$pct" "$C_DIM" \
       $((done / 1048576)) $((done % 1048576 * 10 / 1048576)) \
       $((total / 1048576)) $((total % 1048576 * 10 / 1048576)) "$C_RESET"
   else
-    local spin=(⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷)
-    spin_i=${SPIN_I:-0}
-    printf '\r  %s%s%s %s%d.%d MB downloaded%s\033[K' \
-      "$C_RED" "${spin[$spin_i]}" "$C_RESET" "$C_DIM" \
+    local spin=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+    local spin_i=$((tick % ${#spin[@]}))
+    printf '\r  %s%s%s ▕%s▏ %s%d.%d MB%s\033[K' \
+      "$C_GREEN" "${spin[$spin_i]}" "$C_RESET" "$line" "$C_DIM" \
       $((done / 1048576)) $((done % 1048576 * 10 / 1048576)) "$C_RESET"
-    SPIN_I=$(((spin_i + 1) % ${#spin[@]}))
   fi
 }
 
